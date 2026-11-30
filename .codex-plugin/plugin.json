@@ -1,0 +1,27 @@
+{
+  "name": "quota-router",
+  "version": "0.1.0",
+  "description": "Universal multi-pool LLM quota pacing proxy, local Web Console, and MCP control plane.",
+  "author": { "name": "quota-router", "url": "https://github.com/mmqfans/quota-router" },
+  "homepage": "https://github.com/mmqfans/quota-router",
+  "repository": "https://github.com/mmqfans/quota-router",
+  "license": "MIT",
+  "keywords": ["quota", "llm-router", "mcp", "pacing", "proxy"],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Quota Router",
+    "shortDescription": "Multi-pool LLM quota pacing & Web Console",
+    "longDescription": "Track multi-window quota pacing across LLM subscriptions and API pools, auto-route requests by tier, and configure pools visually in the local Web Console.",
+    "developerName": "quota-router",
+    "category": "Productivity",
+    "capabilities": ["MCP", "Skills", "Quota Routing"],
+    "websiteURL": "https://github.com/mmqfans/quota-router",
+    "defaultPrompt": [
+      "Open the Quota Router Web Console and show me the clickable link.",
+      "Check live quota status across all my pools.",
+      "Recommend the best pool and model for a multi-turn coding task."
+    ],
+    "brandColor": "#0F172A"
+  }
+}

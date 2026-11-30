@@ -1,0 +1,14 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "quota-router",
+  "description": "Universal multi-pool LLM quota pacing proxy, local Web Console, and MCP control plane.",
+  "owner": { "name": "quota-router", "url": "https://github.com/mmqfans/quota-router" },
+  "plugins": [
+    {
+      "name": "quota-router",
+      "description": "Track quota pacing across subscriptions and API pools, auto-route by tier, and manage pools in the local Web Console.",
+      "source": "./",
+      "category": "productivity"
+    }
+  ]
+}

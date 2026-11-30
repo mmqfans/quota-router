@@ -1,0 +1,11 @@
+{
+  "name": "quota-router",
+  "version": "0.1.0",
+  "description": "Universal multi-pool LLM quota pacing proxy, local Web Console, and MCP control plane.",
+  "author": { "name": "quota-router", "url": "https://github.com/mmqfans/quota-router" },
+  "homepage": "https://github.com/mmqfans/quota-router",
+  "repository": "https://github.com/mmqfans/quota-router",
+  "license": "MIT",
+  "keywords": ["quota", "llm-router", "mcp", "pacing", "proxy"],
+  "mcpServers": "./.mcp.json"
+}
