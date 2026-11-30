@@ -8,6 +8,7 @@ from typing import Any, TextIO
 
 from quota_router import __version__
 from quota_router.config import RouterConfig
+from quota_router.daemon import check_readyz
 from quota_router.pacing import PacingRouter
 from quota_router.probes import create_default_registry
 from quota_router.probes.base import ProbeScheduler
@@ -75,6 +76,11 @@ TOOLS_SPEC: list[dict[str, Any]] = [
     {
         "name": "list_tiers",
         "description": "List all configured routing tiers, virtual model aliases, stickiness settings, and candidate pools.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "get_console_url",
+        "description": "Return the clickable URL of the local Quota Router Web Console and whether the proxy is currently online.",
         "inputSchema": {"type": "object", "properties": {}},
     },
 ]
@@ -171,7 +177,9 @@ class MCPServer:
                     "burn_rate_5h_pct_per_hour": round(self.store.get_burn_rate(pool_id, "five_hour"), 3),
                     "snapshot": snap.to_dict() if snap else None,
                 }
+            host_display = "localhost" if self.config.server.host in ("127.0.0.1", "0.0.0.0", "::1") else self.config.server.host
             return {
+                "console_url": f"http://{host_display}:{self.config.server.port}/_dashboard",
                 "pools": pools_out,
                 "cooldowns": self.store.list_active_cooldowns(),
             }
@@ -229,6 +237,17 @@ class MCPServer:
                     }
                     for tname, t in self.config.tiers.items()
                 }
+            }
+
+        if name == "get_console_url":
+            host_display = "localhost" if self.config.server.host in ("127.0.0.1", "0.0.0.0", "::1") else self.config.server.host
+            url = f"http://{host_display}:{self.config.server.port}/_dashboard"
+            ready = bool(check_readyz(self.config.server.host, self.config.server.port, timeout=0.6))
+            return {
+                "console_url": url,
+                "ready": ready,
+                "cli_open_command": "qrouter ui",
+                "start_command": "qrouter start",
             }
 
         raise ValueError(f"Unknown tool: {name}")

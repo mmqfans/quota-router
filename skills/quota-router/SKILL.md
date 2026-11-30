@@ -17,10 +17,12 @@ spawning worker sessions, or dispatching tasks to closed consumer/OAuth pools.
 Call the `quota-router` MCP tools directly (preferred), or run the CLI:
 
 - **MCP**:
-  1. `get_quota_status(refresh=false)` — inspect 5h / weekly / monthly utilization, EWMA burn rates, and active cooldowns across all pools.
+  1. `get_quota_status(refresh=false)` — inspect 5h / weekly / monthly utilization, EWMA burn rates, active cooldowns, and the clickable `console_url`.
   2. `recommend_route(tier="long" | "fast" | "boss" | "heavy_package", include_control_plane=true)` — get the highest-scoring `(pool, model)` candidate with full pacing rationale.
-- **CLI fallback**:
+  3. `get_console_url()` — return the clickable Web Console URL and proxy health status so the user can add/edit pools visually.
+- **CLI / UI**:
   ```bash
+  qrouter ui              # start proxy if needed and open the Web Console
   qrouter status --json
   qrouter route auto:long --include-control-plane
   ```

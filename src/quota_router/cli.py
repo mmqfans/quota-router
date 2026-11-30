@@ -8,6 +8,7 @@ import shutil
 import signal
 import sys
 import time
+import webbrowser
 from pathlib import Path
 from typing import Any
 
@@ -108,6 +109,26 @@ def _cmd_stop(args: argparse.Namespace) -> int:
     ok, msg = stop_daemon()
     print(msg)
     return 0 if ok else 1
+
+
+def _cmd_ui(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    host_display = "localhost" if cfg.server.host in ("127.0.0.1", "0.0.0.0", "::1") else cfg.server.host
+    url = f"http://{host_display}:{cfg.server.port}/_dashboard"
+    ready = check_readyz(cfg.server.host, cfg.server.port, timeout=0.8)
+    if not ready and not args.no_start:
+        ok, msg = start_daemon(config_path=cfg.config_path, host=cfg.server.host, port=cfg.server.port)
+        print(msg)
+        ready = ok
+    print(f"Quota Router Console: {url}")
+    if not ready:
+        print("Note: proxy is not running yet. Start it with `qrouter start`.")
+    if not args.no_browser:
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+    return 0
 
 
 def _render_status(cfg: RouterConfig, store: StateStore, refresh: bool = False, as_json: bool = False) -> int:
@@ -344,6 +365,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_stop = sub.add_parser("stop", help="Stop the background proxy daemon")
     p_stop.set_defaults(func=_cmd_stop)
+
+    p_ui = sub.add_parser("ui", aliases=["open"], help="Open the interactive Web Console in your browser")
+    p_ui.add_argument("--no-start", action="store_true", help="Do not auto-start the proxy daemon if stopped")
+    p_ui.add_argument("--no-browser", action="store_true", help="Print the console URL without opening a browser")
+    p_ui.set_defaults(func=_cmd_ui)
 
     p_status = sub.add_parser("status", help="Show live quota status and tier recommendations")
     p_status.add_argument("--refresh", action="store_true", help="Run live probe adapters before displaying")

@@ -377,23 +377,27 @@ class QuotaProxyHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         path = urllib.parse.urlsplit(self.path).path
         if path == "/readyz":
+            cors_headers = {"Access-Control-Allow-Origin": "*"}
             if self.srv.draining:
-                self._send_json(503, {"service": "quota-router", "ready": False, "reason": "draining"})
+                self._send_json(503, {"service": "quota-router", "ready": False, "reason": "draining"}, extra_headers=cors_headers)
             else:
                 self._send_json(
                     200,
                     {"service": "quota-router", "ready": True, "version": __version__, "started_at": self.srv.started_at},
+                    extra_headers=cors_headers,
                 )
             return
         if path == "/_dashboard":
             if not self._check_auth():
                 return
             data = DASHBOARD_HTML.encode("utf-8")
+            loopback_anc = "http://" + "127.0.0.1:*"
+            csp = f"frame-ancestors 'self' http://localhost:* {loopback_anc} app: file: hermes:;"
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
             self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy", csp)
             self.end_headers()
             self.wfile.write(data)
             return

@@ -69,15 +69,39 @@ def revert_harness(harness: str, backup_dir: Path = BACKUP_DIR) -> tuple[bool, s
     return True, f"Restored {target} from {bak}"
 
 
-def _find_bundled_skill() -> Path | None:
-    candidates = [
-        Path(__file__).resolve().parents[2] / "skills" / "quota-router" / "SKILL.md",
-        Path.cwd() / "skills" / "quota-router" / "SKILL.md",
-    ]
-    for p in candidates:
-        if p.is_file():
-            return p
+def _find_repo_root() -> Path | None:
+    for root in (Path(__file__).resolve().parents[2], Path.cwd()):
+        if (root / "skills" / "quota-router" / "SKILL.md").is_file():
+            return root
     return None
+
+
+def _find_bundled_skill() -> Path | None:
+    root = _find_repo_root()
+    return (root / "skills" / "quota-router" / "SKILL.md") if root else None
+
+
+def _install_hermes_plugin(home: Path) -> str | None:
+    """Copy the unified Hermes plugin (plugin.yaml, __init__.py, desktop/plugin.js, SKILL.md) into ~/.hermes/plugins/quota-router/."""
+    root = _find_repo_root()
+    if root is None:
+        return None
+    plugin_dst = home / ".hermes" / "plugins" / "quota-router"
+    files = [
+        "plugin.yaml",
+        "__init__.py",
+        "desktop/plugin.js",
+        "skills/quota-router/SKILL.md",
+    ]
+    copied = False
+    for rel in files:
+        src = root / rel
+        if src.is_file():
+            dst = plugin_dst / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            copied = True
+    return str(plugin_dst) if copied else None
 
 
 def integrate_harness(
@@ -191,24 +215,30 @@ def integrate_harness(
             + (f"      - --config\n      - {config.config_path}\n" if config.config_path else "")
             + "    enabled: true\n"
         )
+        plugin_dst = home / ".hermes" / "plugins" / "quota-router"
         if not apply:
             return {
                 "harness": "hermes",
                 "applied": False,
                 "target": str(profile_cfg),
-                "action": f"Create isolated Hermes profile at {profile_cfg} without touching existing profiles",
+                "plugin_target": str(plugin_dst),
+                "action": (
+                    f"Create isolated Hermes profile at {profile_cfg} and install Hermes Desktop/Agent plugin at {plugin_dst}"
+                ),
                 "preview": yaml_content.strip(),
-                "usage_hint": "Use with: hermes -p quota-router chat",
+                "usage_hint": "Use with: hermes -p quota-router chat (and click Quota Router in Hermes Desktop sidebar or Plugins page)",
             }
         bak = _record_manifest_and_backup(profile_cfg, "hermes", backup_dir=backup_dir)
         profile_dir.mkdir(parents=True, exist_ok=True)
         profile_cfg.write_text(yaml_content, encoding="utf-8")
+        installed_plugin = _install_hermes_plugin(home)
         return {
             "harness": "hermes",
             "applied": True,
             "target": str(profile_cfg),
+            "plugin_target": installed_plugin,
             "backup": str(bak) if bak else None,
-            "usage_hint": "Use with: hermes -p quota-router chat",
+            "usage_hint": "Use with: hermes -p quota-router chat (and click Quota Router in Hermes Desktop sidebar or Plugins page)",
         }
 
     return {

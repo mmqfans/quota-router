@@ -1,0 +1,9 @@
+name: quota-router
+version: 0.1.0
+description: Multi-harness LLM quota pacing console — adds a Quota Router sidebar entry, in-app console page, live status-bar indicator, Plugins settings page, and /quota-console slash commands in Hermes.
+author: quota-router
+provides_commands:
+  - quota-console
+  - quota-status
+provides_skills:
+  - quota-router

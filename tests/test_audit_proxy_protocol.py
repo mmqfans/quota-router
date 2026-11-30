@@ -188,7 +188,9 @@ class TestAuditProxyProtocol(unittest.TestCase):
         code, hdrs, _ = _call(self.srv, "GET", "/_dashboard")
         self.assertEqual(code, 200)
         self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
-        self.assertEqual(hdrs.get("x-frame-options"), "DENY")
+        csp = hdrs.get("content-security-policy", "")
+        self.assertIn("frame-ancestors 'self'", csp)
+        self.assertNotIn("*", csp.split("frame-ancestors", 1)[1].replace(":*", ""))
 
     def test_internal_and_dynamic_hop_headers_stripped(self) -> None:
         FakeConn.queue[19101] = [FakeResp(200, [b'{"model":"p1/m"}'])]
