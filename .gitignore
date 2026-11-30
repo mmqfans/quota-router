@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+
+# Local runtime state & secrets (never commit!)
+.env
+.env.*
+config.toml
+config.yaml
+config.local.*
+*.db
+*.db-shm
+*.db-wal
+logs/
+state/
+backups/
+
+# Editors & OS
+.DS_Store
+.vscode/
+.idea/
+.pytest_cache/
+.coverage
+htmlcov/

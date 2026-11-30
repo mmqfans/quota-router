@@ -1,0 +1,371 @@
+"""Configuration loading and validation (TOML, JSON, and optional YAML)."""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import tomllib
+import urllib.parse
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from quota_router.credentials import CredentialRef
+
+DEFAULT_CONFIG_PATH = Path("~/.config/quota-router/config.toml").expanduser()
+DEFAULT_DATA_DIR = Path("~/.local/share/quota-router").expanduser()
+
+
+def is_loopback_host(host: str) -> bool:
+    cleaned = host.strip().strip("[]").lower()
+    if cleaned == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
+def is_valid_http_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlsplit(url.strip())
+        return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+    except Exception:
+        return False
+
+
+@dataclass
+class PeakPricingConfig:
+    days: list[int] = field(default_factory=list)  # ISO weekday: 1=Mon .. 7=Sun
+    windows: list[str] = field(default_factory=list)  # ["09:00-12:00", "22:00-02:00"]
+    multiplier: float = 1.0
+    models: list[str] = field(default_factory=list)  # Empty means all models in pool
+
+
+@dataclass
+class ErrorNormalizationRule:
+    match_status: int
+    match_substring: str
+    rewrite_code: str
+    rewrite_message: str
+
+
+@dataclass
+class ServerConfig:
+    host: str = "127.0.0.1"
+    port: int = 41580
+    auth_token_env: str | None = None
+    allow_no_auth: bool = False
+    request_timeout_seconds: float = 600.0
+    max_body_bytes: int = 32 * 1024 * 1024  # 32 MiB cap against OOM DoS
+    max_failover_attempts: int = 3
+    probe_interval_seconds: int = 180
+    timezone: str = "Asia/Shanghai"
+    state_db: str = str(DEFAULT_DATA_DIR / "state.db")
+    audit_log: str = str(DEFAULT_DATA_DIR / "audit.jsonl")
+
+
+@dataclass
+class PacingConfig:
+    ewma_alpha: float = 0.35
+    wall_horizon_minutes: float = 20.0
+    default_5h_cutoff_pct: float = 80.0
+    default_weekly_cutoff_pct: float = 88.0
+    default_monthly_cutoff_pct: float = 90.0
+    session_ttl_seconds: int = 7200
+    default_cooldown_seconds: int = 90
+
+
+@dataclass
+class PoolConfig:
+    pool_id: str
+    display_name: str
+    probe: str  # "opencode_go", "commandcode", "volcengine_ark", "manual", "metering"
+    protocols: list[str] = field(default_factory=lambda: ["chat_completions"])
+    base_url: str = ""
+    auth_header: str = "Authorization"
+    auth_prefix: str = "Bearer "
+    credential: CredentialRef = field(default_factory=CredentialRef)
+    models: dict[str, str] = field(default_factory=dict)  # canonical_name -> upstream_slug
+    extra_headers: dict[str, str] = field(default_factory=dict)
+    control_plane_only: bool = False
+    enabled: bool = True
+    expires_at: str | None = None
+    five_hour_cutoff_pct: float | None = None
+    weekly_cutoff_pct: float | None = None
+    monthly_cutoff_pct: float | None = None
+    peak_pricing: PeakPricingConfig | None = None
+    dispatch_hint: str = ""
+    options: dict[str, Any] = field(default_factory=dict)
+
+    def resolve_upstream_model(self, canonical_or_slug: str) -> str:
+        if canonical_or_slug in self.models:
+            return self.models[canonical_or_slug]
+        return canonical_or_slug
+
+    def supports_model(self, canonical_or_slug: str) -> bool:
+        return canonical_or_slug in self.models or canonical_or_slug in self.models.values()
+
+
+@dataclass
+class TierCandidate:
+    pool: str
+    model: str
+    priority: float = 10.0
+    max_5h_pct: float | None = None
+    max_weekly_pct: float | None = None
+    max_monthly_pct: float | None = None
+
+
+@dataclass
+class TierConfig:
+    name: str
+    description: str = ""
+    sticky: bool = False
+    max_context_tokens: int | None = None
+    candidates: list[TierCandidate] = field(default_factory=list)
+
+
+@dataclass
+class RouterConfig:
+    server: ServerConfig = field(default_factory=ServerConfig)
+    pacing: PacingConfig = field(default_factory=PacingConfig)
+    pools: dict[str, PoolConfig] = field(default_factory=dict)
+    tiers: dict[str, TierConfig] = field(default_factory=dict)
+    error_normalizations: list[ErrorNormalizationRule] = field(default_factory=list)
+    config_path: str | None = None
+
+    def validate(self) -> list[str]:
+        """Return a list of configuration errors (empty if valid)."""
+        errors: list[str] = []
+        if not is_loopback_host(self.server.host):
+            token_val = os.environ.get(self.server.auth_token_env, "").strip() if self.server.auth_token_env else ""
+            if not token_val and not self.server.allow_no_auth:
+                errors.append(
+                    f"Non-loopback host '{self.server.host}' requires non-empty server.auth_token_env "
+                    "(or server.allow_no_auth = true)."
+                )
+        for tier_name, tier in self.tiers.items():
+            for cand in tier.candidates:
+                if cand.pool not in self.pools:
+                    errors.append(f"Tier '{tier_name}' references unknown pool '{cand.pool}'.")
+        for pool_id, pool in self.pools.items():
+            if not pool.control_plane_only:
+                if not pool.base_url:
+                    errors.append(f"Pool '{pool_id}' requires base_url unless control_plane_only = true.")
+                elif not is_valid_http_url(pool.base_url):
+                    errors.append(f"Pool '{pool_id}' has invalid base_url '{pool.base_url}' (must be http/https).")
+        return errors
+
+
+def _parse_raw_config(path: Path) -> dict[str, Any]:
+    suffix = path.suffix.lower()
+    text = path.read_text(encoding="utf-8")
+    if suffix == ".toml":
+        return tomllib.loads(text)
+    if suffix == ".json":
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            raise ValueError("JSON config root must be an object.")
+        return data
+    if suffix in (".yaml", ".yml"):
+        try:
+            import yaml  # type: ignore
+        except ImportError as exc:
+            raise RuntimeError(
+                "YAML config requires PyYAML (`pip install 'quota-router[yaml]'`), "
+                "or use TOML (`config.toml`) with zero dependencies."
+            ) from exc
+        data = yaml.safe_load(text) or {}
+        if not isinstance(data, dict):
+            raise ValueError("YAML config root must be a mapping.")
+        return data
+    try:
+        return tomllib.loads(text)
+    except Exception:
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            raise ValueError("Config root must be a mapping.")
+        return data
+
+
+def _build_config(raw: dict[str, Any], config_path: str | None = None) -> RouterConfig:
+    srv_raw = raw.get("server") or {}
+    server = ServerConfig(
+        host=str(srv_raw.get("host", "127.0.0.1")),
+        port=int(srv_raw.get("port", 41580)),
+        auth_token_env=srv_raw.get("auth_token_env"),
+        allow_no_auth=bool(srv_raw.get("allow_no_auth", False)),
+        request_timeout_seconds=float(srv_raw.get("request_timeout_seconds", 600.0)),
+        max_body_bytes=int(srv_raw.get("max_body_bytes", 32 * 1024 * 1024)),
+        max_failover_attempts=int(srv_raw.get("max_failover_attempts", 3)),
+        probe_interval_seconds=int(srv_raw.get("probe_interval_seconds", 180)),
+        timezone=str(srv_raw.get("timezone", "Asia/Shanghai")),
+        state_db=str(Path(srv_raw.get("state_db", str(DEFAULT_DATA_DIR / "state.db"))).expanduser()),
+        audit_log=str(Path(srv_raw.get("audit_log", str(DEFAULT_DATA_DIR / "audit.jsonl"))).expanduser()),
+    )
+
+    pac_raw = raw.get("pacing") or {}
+    pacing = PacingConfig(
+        ewma_alpha=float(pac_raw.get("ewma_alpha", 0.35)),
+        wall_horizon_minutes=float(pac_raw.get("wall_horizon_minutes", 20.0)),
+        default_5h_cutoff_pct=float(pac_raw.get("default_5h_cutoff_pct", 80.0)),
+        default_weekly_cutoff_pct=float(pac_raw.get("default_weekly_cutoff_pct", 88.0)),
+        default_monthly_cutoff_pct=float(pac_raw.get("default_monthly_cutoff_pct", 90.0)),
+        session_ttl_seconds=int(pac_raw.get("session_ttl_seconds", 7200)),
+        default_cooldown_seconds=int(pac_raw.get("default_cooldown_seconds", 90)),
+    )
+
+    pools: dict[str, PoolConfig] = {}
+    for pool_id, p_raw in (raw.get("pools") or {}).items():
+        if not isinstance(p_raw, dict):
+            continue
+        cred_raw = p_raw.get("credential") or {}
+        cred = CredentialRef(
+            env=cred_raw.get("env"),
+            env_file=cred_raw.get("env_file"),
+            command=cred_raw.get("command"),
+            timeout_seconds=float(cred_raw.get("timeout_seconds", 5.0)),
+        )
+        peak_raw = p_raw.get("peak_pricing")
+        peak = None
+        if isinstance(peak_raw, dict):
+            peak = PeakPricingConfig(
+                days=[int(d) for d in peak_raw.get("days", [])],
+                windows=[str(w) for w in peak_raw.get("windows", [])],
+                multiplier=float(peak_raw.get("multiplier", 1.0)),
+                models=[str(m) for m in peak_raw.get("models", [])],
+            )
+        known_keys = {
+            "display_name",
+            "probe",
+            "protocols",
+            "base_url",
+            "auth_header",
+            "auth_prefix",
+            "credential",
+            "models",
+            "extra_headers",
+            "control_plane_only",
+            "enabled",
+            "expires_at",
+            "five_hour_cutoff_pct",
+            "weekly_cutoff_pct",
+            "monthly_cutoff_pct",
+            "peak_pricing",
+            "dispatch_hint",
+        }
+        options = {k: v for k, v in p_raw.items() if k not in known_keys}
+        pools[pool_id] = PoolConfig(
+            pool_id=pool_id,
+            display_name=str(p_raw.get("display_name", pool_id)),
+            probe=str(p_raw.get("probe", "metering")),
+            protocols=[str(pr) for pr in p_raw.get("protocols", ["chat_completions"])],
+            base_url=str(p_raw.get("base_url", "")).rstrip("/"),
+            auth_header=str(p_raw.get("auth_header", "Authorization")),
+            auth_prefix=str(p_raw.get("auth_prefix", "Bearer ")),
+            credential=cred,
+            models={str(k): str(v) for k, v in (p_raw.get("models") or {}).items()},
+            extra_headers={str(k): str(v) for k, v in (p_raw.get("extra_headers") or {}).items()},
+            control_plane_only=bool(p_raw.get("control_plane_only", False)),
+            enabled=bool(p_raw.get("enabled", True)),
+            expires_at=p_raw.get("expires_at"),
+            five_hour_cutoff_pct=(
+                float(p_raw["five_hour_cutoff_pct"]) if p_raw.get("five_hour_cutoff_pct") is not None else None
+            ),
+            weekly_cutoff_pct=(
+                float(p_raw["weekly_cutoff_pct"]) if p_raw.get("weekly_cutoff_pct") is not None else None
+            ),
+            monthly_cutoff_pct=(
+                float(p_raw["monthly_cutoff_pct"]) if p_raw.get("monthly_cutoff_pct") is not None else None
+            ),
+            peak_pricing=peak,
+            dispatch_hint=str(p_raw.get("dispatch_hint", "")),
+            options=options,
+        )
+
+    tiers: dict[str, TierConfig] = {}
+    for tier_name, t_raw in (raw.get("tiers") or {}).items():
+        if not isinstance(t_raw, dict):
+            continue
+        cands: list[TierCandidate] = []
+        for c_raw in t_raw.get("candidates") or []:
+            if not isinstance(c_raw, dict):
+                continue
+            cands.append(
+                TierCandidate(
+                    pool=str(c_raw["pool"]),
+                    model=str(c_raw["model"]),
+                    priority=float(c_raw.get("priority", 10.0)),
+                    max_5h_pct=float(c_raw["max_5h_pct"]) if c_raw.get("max_5h_pct") is not None else None,
+                    max_weekly_pct=(
+                        float(c_raw["max_weekly_pct"]) if c_raw.get("max_weekly_pct") is not None else None
+                    ),
+                    max_monthly_pct=(
+                        float(c_raw["max_monthly_pct"]) if c_raw.get("max_monthly_pct") is not None else None
+                    ),
+                )
+            )
+        tiers[tier_name] = TierConfig(
+            name=tier_name,
+            description=str(t_raw.get("description", "")),
+            sticky=bool(t_raw.get("sticky", False)),
+            max_context_tokens=(
+                int(t_raw["max_context_tokens"]) if t_raw.get("max_context_tokens") is not None else None
+            ),
+            candidates=cands,
+        )
+
+    norm_rules: list[ErrorNormalizationRule] = []
+    for n_raw in raw.get("error_normalizations") or []:
+        if not isinstance(n_raw, dict):
+            continue
+        norm_rules.append(
+            ErrorNormalizationRule(
+                match_status=int(n_raw.get("match_status", 400)),
+                match_substring=str(n_raw.get("match_substring", "")),
+                rewrite_code=str(n_raw.get("rewrite_code", "context_length_exceeded")),
+                rewrite_message=str(n_raw.get("rewrite_message", "Normalized upstream error")),
+            )
+        )
+
+    return RouterConfig(
+        server=server,
+        pacing=pacing,
+        pools=pools,
+        tiers=tiers,
+        error_normalizations=norm_rules,
+        config_path=config_path,
+    )
+
+
+def resolve_config_path(explicit_path: str | None = None) -> Path:
+    if explicit_path:
+        return Path(explicit_path).expanduser()
+    env_path = os.environ.get("QROUTER_CONFIG")
+    if env_path:
+        return Path(env_path).expanduser()
+    for candidate in (
+        Path("~/.config/quota-router/config.toml").expanduser(),
+        Path("~/.config/quota-router/config.yaml").expanduser(),
+        Path("~/.config/quota-router/config.json").expanduser(),
+        Path("config.toml"),
+    ):
+        if candidate.is_file():
+            return candidate
+    return DEFAULT_CONFIG_PATH
+
+
+def load_config(explicit_path: str | None = None) -> RouterConfig:
+    path = resolve_config_path(explicit_path)
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Config file not found at {path}. Run `qrouter init` to create a starter config."
+        )
+    raw = _parse_raw_config(path)
+    return _build_config(raw, config_path=str(path))
+
+
+def load_config_from_dict(raw: dict[str, Any]) -> RouterConfig:
+    return _build_config(raw, config_path="<memory>")
