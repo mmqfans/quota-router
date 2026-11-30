@@ -28,7 +28,8 @@
 - **首字节前故障转移**：首个有效字节发出前遇 `429 / 5xx / 空流 / 断连` 自动切次优池并记录冷却；`400/413/422` 直通不重试；全池耗尽返回带 `Retry-After` 的 `503`，绝不静默越档切高价模型。
 - **三级融合探针**：后台 Pull 探针（CLI/HTTP 适配器）+ 本地 SQLite 代理记账与响应头反哺（`metering`）+ 封闭池 CLI/MCP 手动校准（`manual`）。
 - **安全接入**：零侵入启动器 `qrouter run <harness>` + 默认 `--dry-run`、自动备份与一键 `revert` 的 `qrouter integrate <agy|hermes|codex>`。
-- **内置可观测性**：终端 `status` / `watch`、零前端构建本地网页看板 `/_dashboard`、SQLite 轨迹与脱敏 JSONL 审计日志。
+- **内置交互式本地控制台与可观测性**：终端 `status` / `watch`、零前端构建的交互式网页控制台 `/_dashboard`（支持一键扫描本机已有配置、零术语向导录入与自动协议/模型探测、封闭池快捷校准与同源 CSRF 防护）、SQLite 轨迹与脱敏 JSONL 审计日志。
+- **凭证安全优先**：`config.toml` 绝不落盘明文 Key，仅存 `env` / `env_file` / `command` 引用；网页表单明确强烈建议使用引用方式，若选择粘贴 Key 则仅写入本机 `0600` 权限 `.env` 且永不回显。
 
 ## 快速上手
 

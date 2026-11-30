@@ -28,8 +28,8 @@ Developers who juggle multiple AI subscriptions and API plans frequently run int
 - **Pre-first-byte failover**: Automatically fails over on `429 / 5xx / empty stream / connection drop` before the first chunk is written; passes through `400/413/422` directly; returns `503` with `Retry-After` if all pools are exhausted.
 - **Three-tier quota sensing**: Background Pull probes (CLI/HTTP adapters), local SQLite metering + `Retry-After`/`*-ratelimit-*` header feedback (`metering`), and CLI/MCP calibration for closed pools (`manual`).
 - **Safe harness integration**: Zero-invasion `qrouter run <harness>` launcher + `--dry-run`/backup/`revert` persistent integrators for `agy`, `hermes`, and `codex`.
-- **Built-in observability**: `qrouter status` / `watch`, zero-build Web Dashboard at `/_dashboard`, SQLite telemetry, and redacted JSONL audit logs.
-- **Credentials by reference only**: Config files never store plaintext API keys—only `env`, `env_file`, or `command` references.
+- **Built-in interactive Web Console & observability**: `qrouter status` / `watch`, zero-build interactive Web Console at `/_dashboard` (one-click local config auto-discovery, zero-jargon guided pool setup with automatic protocol/model detection, live calibration, and CSRF protection), SQLite telemetry, and redacted JSONL audit logs.
+- **Credentials by reference first**: Config files never store plaintext API keys—only `env`, `env_file`, or `command` references. The Web UI strongly recommends references and stores any optional pasted key strictly in a `0600` local `.env` file (never in `config.toml`, never echoed back).
 
 ## Quickstart
 

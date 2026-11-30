@@ -1,4 +1,4 @@
-"""Protocol-preserving multithreaded HTTP/1.1 streaming proxy with pre-first-byte failover."""
+"""Protocol-preserving multithreaded HTTP/1.1 streaming proxy with pre-first-byte failover and local console API."""
 
 from __future__ import annotations
 
@@ -17,11 +17,20 @@ from typing import Any
 
 from quota_router import __version__
 from quota_router.config import PoolConfig, RouterConfig
-from quota_router.credentials import redact_secrets, resolve_credential
+from quota_router.config_writer import (
+    apply_pool_delete,
+    apply_pool_upsert,
+    build_pool_from_payload,
+    write_config_toml,
+)
+from quota_router.credentials import mask_secret, redact_secrets, resolve_credential
 from quota_router.dashboard import DASHBOARD_HTML
+from quota_router.discovery import detect_endpoint, discover_local_configs
 from quota_router.models import CandidateScore, utc_now_iso
 from quota_router.pacing import PacingRouter, derive_session_id
+from quota_router.probes import create_default_registry
 from quota_router.probes.base import ProbeScheduler
+from quota_router.probes.manual import calibrate_manual_pool
 from quota_router.store import StateStore
 
 HOP_BY_HOP_HEADERS = {
@@ -129,7 +138,6 @@ def extract_usage_tokens(raw_bytes: bytes) -> tuple[int, int]:
         except Exception:
             pass
 
-    # Merge usage across SSE events (handles Anthropic message_start input_tokens + message_delta output_tokens)
     best_prompt = 0
     best_completion = 0
     for line in text.splitlines():
@@ -178,7 +186,7 @@ def apply_error_normalization(
     status_code: int,
     body_bytes: bytes,
 ) -> tuple[int, bytes, bool]:
-    """Apply configured lightweight error normalization rules (e.g. code 1261 -> context_length_exceeded)."""
+    """Apply configured lightweight error normalization rules."""
     if not config.error_normalizations or status_code < 400:
         return status_code, body_bytes, False
     text = body_bytes.decode("utf-8", errors="replace")
@@ -209,7 +217,7 @@ class QuotaProxyServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self.config = config
         self.store = store
         self.router = router
-        self.scheduler = scheduler
+        self.scheduler = scheduler or ProbeScheduler(config, store, create_default_registry())
         self.started_at = utc_now_iso()
         self.draining = False
         super().__init__((config.server.host, config.server.port), QuotaProxyHandler)
@@ -220,13 +228,19 @@ class QuotaProxyServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         pools_out: dict[str, Any] = {}
         for pool_id, pool in self.config.pools.items():
             snap = snaps.get(pool_id)
+            secret, cred_src = resolve_credential(pool.credential)
             pools_out[pool_id] = {
                 "display_name": pool.display_name,
                 "probe": pool.probe,
                 "protocols": pool.protocols,
+                "base_url": pool.base_url,
                 "control_plane_only": pool.control_plane_only,
                 "enabled": pool.enabled,
                 "expires_at": pool.expires_at,
+                "credential_ref": pool.credential.describe(),
+                "credential_ready": True if pool.control_plane_only else bool(secret),
+                "credential_hint": "control-plane" if pool.control_plane_only else f"{mask_secret(secret)} ({cred_src})",
+                "models": pool.models,
                 "burn_rate_5h_pct_per_hour": round(self.store.get_burn_rate(pool_id, "five_hour"), 3),
                 "snapshot": snap.to_dict() if snap else None,
             }
@@ -247,6 +261,7 @@ class QuotaProxyServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             "started_at": self.started_at,
             "now_utc": now_u.isoformat(timespec="seconds"),
             "pools": pools_out,
+            "tiers": list(self.config.tiers.keys()),
             "tier_recommendations": tier_recs,
             "cooldowns": self.store.list_active_cooldowns(),
             "recent_events": self.store.get_recent_events(limit=30),
@@ -290,7 +305,6 @@ class QuotaProxyHandler(http.server.BaseHTTPRequestHandler):
             return True
         expected = os.environ.get(token_env, "").strip()
         if not expected:
-            # Fail-closed when auth_token_env is configured but unset/blank
             self._send_json(401, {"error": {"type": "authentication_error", "message": "Proxy auth token env is unset"}})
             return False
         auth = (self.headers.get("Authorization") or "").strip()
@@ -304,6 +318,50 @@ class QuotaProxyHandler(http.server.BaseHTTPRequestHandler):
             return True
         self._send_json(401, {"error": {"type": "authentication_error", "message": "Invalid proxy auth token"}})
         return False
+
+    def _check_same_origin(self) -> bool:
+        """CSRF guard for mutating /_api/* console endpoints: reject cross-origin browser requests."""
+        origin = (self.headers.get("Origin") or "").strip()
+        if not origin:
+            return True
+        parsed = urllib.parse.urlsplit(origin)
+        allowed_hosts = {"localhost", "127.0.0.1", "::1", self.srv.config.server.host}
+        if parsed.scheme in ("http", "https") and (parsed.hostname or "").lower() in allowed_hosts:
+            return True
+        self._send_json(403, {"error": {"type": "forbidden", "message": "Cross-origin request rejected"}})
+        return False
+
+    def _read_json_body(self) -> dict[str, Any] | None:
+        if self.headers.get("Transfer-Encoding") and self.headers.get("Content-Length"):
+            self._send_json(
+                400,
+                {"error": {"type": "invalid_request_error", "message": "Conflicting Transfer-Encoding and Content-Length"}},
+            )
+            return None
+        cl_raw = self.headers.get("Content-Length")
+        if cl_raw is None:
+            self._send_json(400, {"error": {"type": "invalid_request_error", "message": "Missing Content-Length"}})
+            return None
+        try:
+            raw_len = int(cl_raw.strip())
+        except ValueError:
+            self._send_json(400, {"error": {"type": "invalid_request_error", "message": "Invalid Content-Length header"}})
+            return None
+        if raw_len <= 0:
+            self._send_json(400, {"error": {"type": "invalid_request_error", "message": "Empty request body"}})
+            return None
+        if raw_len > self.srv.config.server.max_body_bytes:
+            self._send_json(413, {"error": {"type": "invalid_request_error", "message": "Request body exceeds max_body_bytes"}})
+            return None
+        raw_body = self.rfile.read(raw_len)
+        try:
+            body_obj = json.loads(raw_body.decode("utf-8"))
+            if not isinstance(body_obj, dict):
+                raise ValueError("JSON root must be an object")
+            return body_obj
+        except Exception as exc:
+            self._send_json(400, {"error": {"type": "invalid_request_error", "message": f"Invalid JSON: {exc}"}})
+            return None
 
     def _send_json(self, status: int, payload: dict[str, Any], extra_headers: dict[str, str] | None = None) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -344,6 +402,24 @@ class QuotaProxyHandler(http.server.BaseHTTPRequestHandler):
                 return
             self._send_json(200, self.srv.build_status_payload())
             return
+        if path == "/_api/discover":
+            if not self._check_auth():
+                return
+            items = discover_local_configs()
+            self._send_json(200, {"discovered": items})
+            return
+        if path == "/_api/config":
+            if not self._check_auth():
+                return
+            self._send_json(
+                200,
+                {
+                    "config_path": self.srv.config.config_path,
+                    "tiers": list(self.srv.config.tiers.keys()),
+                    "pools": list(self.srv.config.pools.keys()),
+                },
+            )
+            return
         if path in ("/v1/models", "/models"):
             if not self._check_auth():
                 return
@@ -351,46 +427,124 @@ class QuotaProxyHandler(http.server.BaseHTTPRequestHandler):
             return
         self._send_json(404, {"error": {"type": "not_found", "message": f"Unknown path: {path}"}})
 
+    def do_DELETE(self) -> None:
+        if not self._check_auth() or not self._check_same_origin():
+            return
+        path = urllib.parse.urlsplit(self.path).path
+        if path.startswith("/_api/pools/"):
+            pool_id = urllib.parse.unquote(path[len("/_api/pools/") :]).strip("/")
+            if not apply_pool_delete(self.srv.config, pool_id):
+                self._send_json(404, {"error": {"type": "not_found", "message": f"Unknown pool: {pool_id}"}})
+                return
+            write_config_toml(self.srv.config)
+            self._send_json(200, {"ok": True, "deleted": pool_id})
+            return
+        self._send_json(404, {"error": {"type": "not_found", "message": f"Unsupported DELETE path: {path}"}})
+
+    def _handle_console_post(self, path: str) -> bool:
+        if not path.startswith("/_api/"):
+            return False
+        if not self._check_same_origin():
+            return True
+
+        if path == "/_api/refresh":
+            snaps = self.srv.scheduler.refresh_all()
+            self._send_json(200, {"ok": True, "refreshed": list(snaps.keys())})
+            return True
+
+        if path == "/_api/detect":
+            body_obj = self._read_json_body()
+            if body_obj is None:
+                return True
+            secret = str(body_obj.get("pasted_secret") or "").strip() or None
+            if not secret and body_obj.get("env"):
+                from quota_router.credentials import CredentialRef
+
+                secret, _ = resolve_credential(
+                    CredentialRef(env=str(body_obj.get("env")), env_file=body_obj.get("env_file"))
+                )
+            result = detect_endpoint(
+                str(body_obj.get("base_url") or ""),
+                secret=secret,
+                auth_header=str(body_obj.get("auth_header") or "Authorization"),
+                auth_prefix=str(body_obj.get("auth_prefix") if body_obj.get("auth_prefix") is not None else "Bearer "),
+            )
+            self._send_json(200 if result.get("ok") else 400, result)
+            return True
+
+        if path == "/_api/pools":
+            body_obj = self._read_json_body()
+            if body_obj is None:
+                return True
+            try:
+                pool, tiers = build_pool_from_payload(body_obj)
+            except ValueError as exc:
+                self._send_json(400, {"error": {"type": "invalid_request_error", "message": str(exc)}})
+                return True
+            apply_pool_upsert(self.srv.config, pool, tiers)
+            saved_path = write_config_toml(self.srv.config)
+            snap = self.srv.scheduler.refresh_pool(pool)
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "pool_id": pool.pool_id,
+                    "config_saved": str(saved_path) if saved_path else None,
+                    "snapshot": snap.to_dict(),
+                },
+            )
+            return True
+
+        if path.startswith("/_api/pools/") and path.endswith("/refresh"):
+            pool_id = urllib.parse.unquote(path[len("/_api/pools/") : -len("/refresh")]).strip("/")
+            pool = self.srv.config.pools.get(pool_id)
+            if pool is None:
+                self._send_json(404, {"error": {"type": "not_found", "message": f"Unknown pool: {pool_id}"}})
+                return True
+            snap = self.srv.scheduler.refresh_pool(pool)
+            self._send_json(200, {"ok": True, "pool_id": pool_id, "snapshot": snap.to_dict()})
+            return True
+
+        if path.startswith("/_api/pools/") and path.endswith("/calibrate"):
+            pool_id = urllib.parse.unquote(path[len("/_api/pools/") : -len("/calibrate")]).strip("/")
+            pool = self.srv.config.pools.get(pool_id)
+            if pool is None:
+                self._send_json(404, {"error": {"type": "not_found", "message": f"Unknown pool: {pool_id}"}})
+                return True
+            body_obj = self._read_json_body()
+            if body_obj is None:
+                return True
+            state = calibrate_manual_pool(
+                self.srv.store,
+                pool_id,
+                five_hour_pct=body_obj.get("five_hour_pct"),
+                weekly_pct=body_obj.get("weekly_pct"),
+                monthly_pct=body_obj.get("monthly_pct"),
+                throttled_minutes=body_obj.get("throttled_minutes"),
+                reset=bool(body_obj.get("reset", False)),
+            )
+            snap = self.srv.scheduler.refresh_pool(pool) if pool.probe == "manual" else self.srv.store.get_snapshot(pool_id)
+            self._send_json(200, {"ok": True, "pool_id": pool_id, "state": state, "snapshot": snap.to_dict() if snap else None})
+            return True
+
+        self._send_json(404, {"error": {"type": "not_found", "message": f"Unknown console API path: {path}"}})
+        return True
+
     def do_POST(self) -> None:
         if not self._check_auth():
             return
         path = urllib.parse.urlsplit(self.path).path
+        if self._handle_console_post(path):
+            return
+
         proto_info = PROTOCOL_ENDPOINTS.get(path)
         if proto_info is None:
             self._send_json(404, {"error": {"type": "not_found", "message": f"Unsupported endpoint: {path}"}})
             return
 
         protocol, upstream_suffix = proto_info
-        if self.headers.get("Transfer-Encoding") and self.headers.get("Content-Length"):
-            self._send_json(
-                400,
-                {"error": {"type": "invalid_request_error", "message": "Conflicting Transfer-Encoding and Content-Length"}},
-            )
-            return
-
-        cl_raw = self.headers.get("Content-Length")
-        if cl_raw is None:
-            self._send_json(400, {"error": {"type": "invalid_request_error", "message": "Missing Content-Length"}})
-            return
-        try:
-            raw_len = int(cl_raw.strip())
-        except ValueError:
-            self._send_json(400, {"error": {"type": "invalid_request_error", "message": "Invalid Content-Length header"}})
-            return
-        if raw_len <= 0:
-            self._send_json(400, {"error": {"type": "invalid_request_error", "message": "Empty request body"}})
-            return
-        if raw_len > self.srv.config.server.max_body_bytes:
-            self._send_json(413, {"error": {"type": "invalid_request_error", "message": "Request body exceeds max_body_bytes"}})
-            return
-
-        raw_body = self.rfile.read(raw_len)
-        try:
-            body_obj = json.loads(raw_body.decode("utf-8"))
-            if not isinstance(body_obj, dict):
-                raise ValueError("JSON root must be an object")
-        except Exception as exc:
-            self._send_json(400, {"error": {"type": "invalid_request_error", "message": f"Invalid JSON: {exc}"}})
+        body_obj = self._read_json_body()
+        if body_obj is None:
             return
 
         req_headers = {k: v for k, v in self.headers.items()}
@@ -515,7 +669,6 @@ class QuotaProxyHandler(http.server.BaseHTTPRequestHandler):
         if parsed.query:
             upstream_path = f"{upstream_path}?{parsed.query}"
 
-        # Strip static hop-by-hop + dynamic Connection-nominated headers
         dynamic_hop: set[str] = set()
         for k, v in req_headers.items():
             if k.lower() == "connection":
@@ -598,7 +751,6 @@ class QuotaProxyHandler(http.server.BaseHTTPRequestHandler):
                 self.end_headers()
                 self.close_connection = True
 
-                # Keep head_buf (for Anthropic message_start input_tokens) + tail_buf (for final output_tokens)
                 head_buf = bytearray(first_chunk[:8192])
                 tail_buf = bytearray(first_chunk[-8192:])
                 self.wfile.write(first_chunk)
