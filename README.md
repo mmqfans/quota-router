@@ -2,73 +2,83 @@
 
 > **English** | [简体中文](README.zh-CN.md)
 
-**Universal quota-aware LLM router, zero-dependency local streaming proxy, and MCP control plane for AI coding harnesses.**
+**Universal quota-aware LLM router, interactive local Web Console, zero-dependency streaming proxy, and multi-harness native plugin for AI coding assistants.**
 
-Supports **Antigravity (`agy`)**, **Hermes Agent**, **OpenAI Codex**, **Claude Code (`cc`)**, **DSH**, **OpenCode**, and any OpenAI- or Anthropic-compatible client.
+Works with **Hermes (Desktop + CLI)**, **Antigravity (`agy`) / Gemini CLI**, **OpenAI Codex**, **Claude Code (`cc`)**, **OpenCode**, **Cursor / Windsurf**, **DSH**, and any OpenAI- or Anthropic-compatible client.
 
-## Why quota-router?
+---
 
-Developers who juggle multiple AI subscriptions and API plans frequently run into three issues:
+## What Can This Plugin Do?
 
-- One plan's short-term rolling window gets rate-limited while another plan's monthly quota sits unused and expires.
-- Switching plans manually breaks flow, risks breaking harness configs, or invalidates a long-context prompt cache mid-session.
-- Heavy cross-protocol gateways frequently drop `usage`, corrupt reasoning fields, or fail silently with 502s.
+If you use more than one AI subscription, coding plan, or API provider, `quota-router` acts as a single local traffic controller across all of your AI coding tools:
 
-`quota-router` solves this with a **dual-plane, zero-dependency** architecture:
+1. **Manage all your plans in one visual Web Console — without hand-editing config files**
+   - Run `qrouter ui` (or click **Quota Router** right inside the Hermes Desktop sidebar) to open the built-in local console at `http://localhost:41580/_dashboard`.
+   - Click **Scan Local Configs** to auto-import existing endpoints and credential references already configured on your machine, or paste any API base URL to auto-detect its protocol, available models, and best quota tracking mode.
+2. **Automatically pick the healthiest pool before you hit a rate limit**
+   - Group your plans into task tiers (`auto:long` for multi-turn coding, `auto:fast` for quick single-shot edits, `auto:boss` for hard escalations, or `auto`).
+   - Scores every candidate in real time by **multi-window pace gap** (5-hour / weekly / monthly), **expiring-plan urgency**, **EWMA burn-rate wall prediction**, and **peak-hour pricing multipliers**.
+3. **Fail over seamlessly before the first token arrives**
+   - When an upstream returns `429`, `5xx`, an empty stream, or drops the connection before the first chunk is sent, the proxy records a cooldown and transparently retries the next-best pool.
+   - Sticky tiers (`auto:long`) keep each conversation pinned to the same pool to preserve prompt caching, while burst tiers (`auto:fast`) rebalance every request.
+4. **Keep closed OAuth / App subscriptions in the same schedule**
+   - Even subscriptions that cannot route through a local API proxy can be tracked as control-plane pools, calibrated in one click from the Web Console or via MCP, and included in AI routing recommendations.
+5. **Give every AI coding harness live quota awareness via MCP & slash commands**
+   - Your AI assistant can check remaining quota (`get_quota_status`), ask which pool/model to use (`recommend_route`), calibrate throttled pools (`report_pool_event`), and surface a clickable link to the Web Console (`get_console_url`).
 
-- **Data plane**: Local HTTP/1.1 streaming proxy (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1/models`, `/readyz`, `/_status`, `/_dashboard`) with same-protocol passthrough and pre-first-byte failover.
-- **Control plane**: Stdio JSON-RPC 2.0 MCP server, CLI, and universal `SKILL.md` sharing the same SQLite state store and Tiered Pacing engine so closed OAuth/App pools participate in unified scheduling.
+## Feature Highlights
 
-## Key Features
+### Interactive Web Console & Zero-Jargon Setup
+- **One-click open**: Launch from the Hermes Desktop sidebar / status bar / Plugins page, run `qrouter ui`, or type `/quota-console` in chat.
+- **Local config auto-discovery**: Reads existing local harness configs (metadata and env variable names only — never echoes raw secrets) so you can import pools in one click.
+- **Automatic endpoint detection**: Probes `/models` and endpoint URLs to infer OpenAI vs. Anthropic protocol, model lists, and the right quota adapter automatically.
+- **Live pool calibration & controls**: Refresh probes, calibrate 5h/weekly/monthly usage, mark temporary throttling, and add or remove pools live without restarting.
 
+### Native Multi-Harness Plugin Support
+- **Hermes (Desktop + CLI)**: Ships `plugin.yaml`, `__init__.py`, and `desktop/plugin.js` — adds a **Quota Router** sidebar item, an in-app embedded console page, a live status-bar indicator dot, a **Settings ▸ Plugins** page with quick-open buttons, `⌘K` palette entry, and `/quota-console` / `/quota-status` slash commands.
+- **Gemini CLI / Antigravity**: Ships `gemini-extension.json`, `AGENTS.md`, and `commands/quota-*.toml` (`/quota-console`, `/quota-status`, `/quota-route`).
+- **OpenCode & Generic MCP Harnesses**: Ships `opencode.json`, `.mcp.json`, `plugin.json`, and universal `skills/quota-router/SKILL.md`.
+- **Safe CLI Integration**: Zero-invasion `qrouter run <harness>` launcher plus `--dry-run`, automatic backup, and one-command `qrouter revert <harness>`.
+
+### Core Proxy & Pacing Engine
 - **Zero mandatory dependencies**: Pure Python 3.11+ standard library (`tomllib`, `sqlite3`, `http.client`, `ssl`). Optional `PyYAML` extra for `.yaml` configs.
-- **Protocol-preserving passthrough**: Routes strictly to upstreams supporting the incoming protocol; relays SSE chunk-by-chunk, preserves `usage`, and supports opt-in error-code normalization.
-- **Tiered Pacing & EWMA burn-rate engine**: Group models into task tiers (`auto:long`, `auto:fast`, `auto:boss`, or `auto`). Candidates are ranked by multi-window pace gap, expiring-plan urgency, EWMA time-to-wall prediction, and peak-hour multipliers.
-- **Tiered session stickiness**: Sticky tiers (`auto:long`) pin each conversation to protect prompt cache; burst tiers (`auto:fast`) balance dynamically per request.
-- **Pre-first-byte failover**: Automatically fails over on `429 / 5xx / empty stream / connection drop` before the first chunk is written; passes through `400/413/422` directly; returns `503` with `Retry-After` if all pools are exhausted.
-- **Three-tier quota sensing**: Background Pull probes (CLI/HTTP adapters), local SQLite metering + `Retry-After`/`*-ratelimit-*` header feedback (`metering`), and CLI/MCP calibration for closed pools (`manual`).
-- **Safe harness integration**: Zero-invasion `qrouter run <harness>` launcher + `--dry-run`/backup/`revert` persistent integrators for `agy`, `hermes`, and `codex`.
-- **Built-in interactive Web Console & observability**: `qrouter status` / `watch`, zero-build interactive Web Console at `/_dashboard` (one-click local config auto-discovery, zero-jargon guided pool setup with automatic protocol/model detection, live calibration, and CSRF protection), SQLite telemetry, and redacted JSONL audit logs.
-- **Credentials by reference first**: Config files never store plaintext API keys—only `env`, `env_file`, or `command` references. The Web UI strongly recommends references and stores any optional pasted key strictly in a `0600` local `.env` file (never in `config.toml`, never echoed back).
+- **Protocol-preserving streaming passthrough**: Supports `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, and `/v1/models`; relays SSE chunk-by-chunk, preserves `usage` (including split SSE events), and supports opt-in error-code normalization.
+- **Three-tier quota sensing**: Background Pull probes (extensible CLI/HTTP adapters), passive local SQLite metering + `Retry-After` / `*-ratelimit-*` header feedback (`metering`), and manual/MCP calibration for closed pools (`manual`).
+
+### Local-First Security & Privacy
+- **Credentials by reference first**: Config files store `env`, `env_file`, or `command` references — never plaintext keys. The Web Console explicitly warns users to prefer references; if a user chooses to paste a key, it is written only to a local `0600`-permission `.env` file and never stored in `config.toml` or echoed back.
+- **Strict local boundary**: Binds to loopback (`localhost`) by default; non-loopback hosts refuse to start unless `server.auth_token_env` is set and non-empty.
+- **Hardened Web Console**: Zero `innerHTML` (safe DOM APIs only), `Content-Security-Policy: frame-ancestors` restricting embedding strictly to localhost / Hermes Desktop, and same-origin CSRF checks on all `/_api/*` write endpoints.
 
 ## Quickstart
 
 ```bash
-# Install from GitHub or local checkout (Python 3.11+)
+# 1. Install (Python 3.11+)
 uv tool install git+https://github.com/mmqfans/quota-router.git
-# or locally: uv tool install -e .
+# or from a local checkout: uv tool install -e .
 
-# Initialize starter config and check credentials/probes
+# 2. Initialize starter config and open the interactive Web Console
 qrouter init
-qrouter doctor --probe
-
-# Start background proxy and check live status
-qrouter start
-qrouter status
+qrouter ui
 ```
 
-Open `http://localhost:41580/_dashboard` in your browser for the live quota dashboard.
+`qrouter ui` starts the local proxy if needed and opens `http://localhost:41580/_dashboard` in your browser so you can scan existing configs or add your first pool visually.
 
-### Connect Harnesses
+### Native Plugin Installation by Harness
 
-```bash
-# Zero-invasion trial (does not modify any config file)
-qrouter run codex --tier long
-qrouter run claude --tier fast
-
-# Preview persistent integration (dry-run by default)
-qrouter integrate agy
-qrouter integrate hermes
-qrouter integrate codex
-
-# Apply with automatic backup (revert anytime via `qrouter revert <harness>`)
-qrouter integrate codex --apply
-```
+| Harness | How to Install / Connect | What You Get |
+|---|---|---|
+| **Hermes Desktop / CLI** | Add `mmqfans/quota-router` in **Plugins**, or run `qrouter integrate hermes --apply` | Sidebar button, in-app console page, status-bar live dot, Plugins settings shortcuts, `/quota-console`, `/quota-status`, Skill |
+| **Gemini CLI / Antigravity** | `gemini extensions install https://github.com/mmqfans/quota-router` or `qrouter integrate agy --apply` | Auto-registered MCP server, `AGENTS.md` context, `/quota-console`, `/quota-status`, `/quota-route`, Skill |
+| **OpenCode** | Point OpenCode to `opencode.json` / `.mcp.json` or launch via `qrouter run opencode` | Local MCP control plane + universal Skill |
+| **Codex / Claude Code** | Zero-invasion `qrouter run codex --tier long` / `qrouter run claude --tier fast`, or `qrouter integrate codex --apply` | Pre-configured proxy provider, MCP tools, and reversible backup (`qrouter revert`) |
+| **Any OpenAI / Anthropic Client** | Point base URL to `http://localhost:41580/v1` (OpenAI) or `http://localhost:41580` (Anthropic) | Virtual models `auto`, `auto:long`, `auto:fast`, `auto:boss` |
 
 ## CLI Reference
 
 | Command | Description |
 |---|---|
+| `qrouter ui` / `open` | Start proxy if needed and open the interactive Web Console |
 | `qrouter init` | Create starter `~/.config/quota-router/config.toml` |
 | `qrouter doctor [--probe]` | Validate config, credential presence (masked), and probe health |
 | `qrouter start` / `stop` | Manage background proxy daemon |
@@ -91,11 +101,6 @@ qrouter integrate codex --apply
 - [Writing Custom Probe Adapters](docs/ADAPTER_GUIDE.md)
 - [Universal Cross-Harness Skill](skills/quota-router/SKILL.md)
 - [Contributing](CONTRIBUTING.md) | [Changelog](CHANGELOG.md)
-
-## Security
-
-- Binds to loopback (`127.0.0.1`) by default. Non-loopback hosts refuse to start unless `server.auth_token_env` is configured.
-- Plaintext API keys are never written to config files, SQLite, JSONL audit logs, `/_status`, or MCP responses.
 
 ## License
 
