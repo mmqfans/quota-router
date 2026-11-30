@@ -1,0 +1,2 @@
+description = "Show or open the Quota Router Web Console"
+prompt = "Call the quota-router MCP tool `get_console_url` (or check `qrouter ui`) and give the user the clickable Web Console URL plus whether the local proxy is currently online. If offline, include the one-line start command `qrouter ui`."

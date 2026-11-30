@@ -1,0 +1,2 @@
+description = "Check live quota status across all configured LLM pools"
+prompt = "Call the quota-router MCP tool `get_quota_status` with `refresh=false` (or `refresh=true` if the user passes `refresh` in {{args}}) and present a concise table of pool utilization, active cooldowns, and the clickable `console_url`."

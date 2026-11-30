@@ -1,0 +1,12 @@
+{
+  "name": "quota-router",
+  "version": "0.1.0",
+  "description": "Universal multi-pool LLM quota pacing proxy, local Web Console, and MCP control plane.",
+  "contextFileName": "AGENTS.md",
+  "mcpServers": {
+    "quota-router": {
+      "command": "qrouter",
+      "args": ["mcp"]
+    }
+  }
+}

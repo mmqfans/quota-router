@@ -197,6 +197,29 @@ class HermesPluginAndEntryTests(unittest.TestCase):
         self.assertTrue((plugin_dir / "desktop" / "plugin.js").is_file())
         self.assertTrue((plugin_dir / "skills" / "quota-router" / "SKILL.md").is_file())
 
+    def test_multi_harness_native_manifests_valid(self) -> None:
+        mcp = json.loads((REPO_ROOT / ".mcp.json").read_text(encoding="utf-8"))
+        self.assertIn("quota-router", mcp["mcpServers"])
+
+        gem = json.loads((REPO_ROOT / "gemini-extension.json").read_text(encoding="utf-8"))
+        self.assertEqual(gem["name"], "quota-router")
+        self.assertEqual(gem["contextFileName"], "AGENTS.md")
+        self.assertIn("quota-router", gem["mcpServers"])
+
+        oc = json.loads((REPO_ROOT / "opencode.json").read_text(encoding="utf-8"))
+        self.assertIn("quota-router", oc["mcp"])
+
+        pj = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(pj["name"], "quota-router")
+
+        self.assertTrue((REPO_ROOT / "AGENTS.md").is_file())
+        for cmd in ("quota-console.toml", "quota-status.toml", "quota-route.toml"):
+            p = REPO_ROOT / "commands" / cmd
+            self.assertTrue(p.is_file(), f"Missing {p}")
+            txt = p.read_text(encoding="utf-8")
+            self.assertIn("description =", txt)
+            self.assertIn("prompt =", txt)
+
 
 if __name__ == "__main__":
     unittest.main()

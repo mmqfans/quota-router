@@ -1,0 +1,2 @@
+description = "Recommend the optimal pool and model for a task tier"
+prompt = "Call the quota-router MCP tool `recommend_route` for tier `{{args}}` (defaulting to `long` if empty) with `include_control_plane=true`, and report the top recommended pool/model with its pacing score and rationale."

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "quota-router": {
+      "command": "qrouter",
+      "args": ["mcp"]
+    }
+  }
+}
