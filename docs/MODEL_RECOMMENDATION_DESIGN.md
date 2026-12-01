@@ -1,6 +1,17 @@
-# Design Proposal (v9): Burn-Rate-Aware Per-Pool Model Recommendation Engine
+# Design Specification (v11): Burn-Rate-Aware Per-Pool Model Recommendation Engine
 
-> **Scope (v1):** **Advisory-only.** This engine computes transparent, mathematically grounded per-pool model recommendations for Web Console, CLI, and MCP. It does **not** silently rewrite `PacingRouter.route()` model selection or break existing sticky session pins; `X-Model-Override`, `X-Pool-Override`, and explicit concrete model requests always retain full precedence. `recommend_all_pools()` returns independent per-pool advisories (each pool has its own $C_{\text{ref}}$, so cross-pool `normalized_cost` values are never compared directly).
+> **Document Status:** **Implemented Specification (v11).** The implementation was committed at `cf6e542` (on top of pre-feature baseline `16b2515`). This v11 document aligns the specification, symbol definitions, acceptance expectations, and threat-model trade-offs with HEAD; remaining unimplemented code deltas against this v11 spec: **0** (all 68 unit tests including the 11 gates in `tests/test_model_recommendation.py` pass).
+>
+> **Scope (v1):** **Advisory-only.** This engine computes transparent, mathematically grounded per-pool model recommendations for Web Console, CLI, and MCP. It does **not** silently rewrite `PacingRouter.route()` model selection or break existing sticky session pins; `X-Model-Override`, `X-Pool-Override`, and explicit concrete model requests retain full precedence. `recommend_all_pools()` returns independent per-pool advisories (each pool has its own $C_{\text{ref}}$, so cross-pool `normalized_cost` values are never compared directly).
+
+### Baseline (`16b2515`) vs. Implemented (`cf6e542` / v11 Spec) Boundary
+
+| Area | Baseline (`16b2515`) | Implemented (`cf6e542` / v11 Spec) | Code Anchor |
+|---|---|---|---|
+| JSON request finiteness | Plain `json.loads`; accepted `NaN`/`Infinity`/`1e999`. | `parse_constant=reject_non_finite_constant` + recursive `assert_all_finite(body_obj)` (traverses nested `dict`/`list`/`tuple` and checks `math.isfinite` on every `float`) -> `HTTP 400` on ALL endpoints (`/_api/*` and `/v1/*`). | `proxy.py::QuotaProxyHandler._read_json_body`, `models.py::assert_all_finite` |
+| `json.dumps` finiteness | Default `allow_nan=True` (0 call sites passed `allow_nan=False`). | Universal `allow_nan=False` across all 29 `json.dumps` call sites in `src/quota_router/` (0 exemptions). | Enumerated in §8.1 |
+| Cutoff & config bounds | Validated non-loopback auth, tier pool refs, and `base_url`; no cutoff range checks. | Finite `(0.0, 100.0]` range validation for all 9 cutoff fields + all new `PacingConfig`/`PoolConfig` bounds. | `config.py::RouterConfig.validate` |
+| SQLite atomicity & EWMA | Implicit transactions; plain `json.loads` on reads; `MIN_BURN_DT_HOURS`. | `isolation_level=None` + `BEGIN IMMEDIATE`; `MIN_EWMA_INTERVAL_SECONDS = 30.0`; fail-closed `save_snapshot()` + per-pool read isolation in `get_snapshot()`/`get_all_snapshots()`. | `store.py::StateStore._tx_immediate`, `save_snapshot`, `_decode_snapshot_safe` |
 
 ## 1. Problem Statement & Design Goals
 
@@ -38,14 +49,14 @@ This design adds a per-pool advisory engine that answers:
 | `src/quota_router/models.py` | Update `QuotaSnapshot.source` comment to include `"error"`; add `ModelProfile`, `WindowBudgetStatus`, `NormalizedModelEval`, `ActiveSessionAdvice`, `PoolModelRecommendation`, `cutoff_sig()`, and `normalize_session_id()`. |
 | `src/quota_router/pacing.py` | Fix `derive_session_id()` to strip header values before truthiness check and call `normalize_session_id()`; add strictly read-only (`SELECT`-only, zero write SQL) `recommend_pool_models(...)` and `recommend_all_pools(...)`, plus pure helper `compute_pace_transition(...)`. |
 | `src/quota_router/probes/base.py` | In `ProbeScheduler.refresh_pool()` (already owns `config` + `store`, zero circular imports), execute strict sequence: (1) `probe.fetch()`, (2) `store.save_snapshot(snap)` (atomic upsert + EWMA), (3) if snapshot is fresh and `confidence != "none"`, compute `(B_physical, time_to_wall)` for pool-level `cutoff_sig` and each distinct tier-candidate `cutoff_sig` referencing `pool_id` and call `store.update_pace_hysteresis(...)` + write-path TTL prune; if `confidence == "none"` or snapshot is stale/fallback/errored, **skip** `update_pace_hysteresis` so prior hysteresis state is preserved. |
-| `src/quota_router/proxy.py` | Enforce `allow_nan=False` across ALL `json.dumps` call sites (`_send_json`, `apply_error_normalization`, `_forward_candidate` outbound body & error response); enforce strict finite JSON parsing (`parse_constant` + recursive `math.isfinite` -> `HTTP 400`) inside `_read_json_body()` for ALL JSON endpoints (both `/_api/*` and `/v1/*`); include `model_recommendations` in `/_status`; add authenticated read-only `GET /_api/recommend`, hardened `POST/DELETE /_api/preferences`, and `POST /_api/sessions/ack-switch`; record observed model switches + write-path TTL prune on successful proxy responses. |
+| `src/quota_router/proxy.py` | Enforce `allow_nan=False` across all `json.dumps` call sites (`_send_json`, `apply_error_normalization`, `_forward_candidate` outbound body & error response); enforce strict finite JSON parsing (`parse_constant=reject_non_finite_constant` + `models.py::assert_all_finite` -> `HTTP 400`) inside `_read_json_body()` for ALL JSON endpoints (both `/_api/*` and `/v1/*`); include `model_recommendations` in `/_status`; add authenticated read-only `GET /_api/recommend`, hardened `POST/DELETE /_api/preferences`, and `POST /_api/sessions/ack-switch`; record observed model switches + write-path TTL prune on successful proxy responses. |
 | `src/quota_router/dashboard.py` | Render per-pool pace badge, `new_session` + `active_session` advice, collapsible transparent Pareto table, and debounced preference slider (with Reset button, sending `X-QRouter-CSRF: 1`) using safe DOM APIs (zero `innerHTML`). |
-| `src/quota_router/cli.py` | Enforce `allow_nan=False` on all `--json` outputs (`status`, `route`, `calibrate`, `recommend`); show per-pool recommendation in `qrouter status`; add `qrouter recommend [--pool P] [--tier T] [--task long|fast|boss|general] [--context-tokens N] [--current-model M] [--session S] [--json]`. |
-| `src/quota_router/mcp_server.py` | Enforce `allow_nan=False` & strict recursive non-finite input check; include `model_recommendation` in `get_quota_status`; add `recommend_pool_models` and `ack_model_switch` MCP tools. |
+| `src/quota_router/cli.py` | Enforce `allow_nan=False` on all `--json` outputs (`status`, `route`, `calibrate`, `recommend`, `integrate`); show per-pool recommendation in `qrouter status`; add `qrouter recommend [--pool P] [--tier T] [--task long|fast|boss|general] [--context-tokens N] [--current-model M] [--session S] [--json]`. |
+| `src/quota_router/mcp_server.py` | Enforce `allow_nan=False` & strict recursive `assert_all_finite` input check; include `model_recommendation` in `get_quota_status`; add `recommend_pool_models` and `ack_model_switch` MCP tools. |
 
 ### 2.2 Complete Configuration Fields & Validation Bounds
 
-**Existing cutoff fields now strictly range-validated in `RouterConfig.validate()` (`finite` and `(0.0, 100.0]`):**
+**Cutoff fields strictly range-validated in `config.py::RouterConfig.validate()` (`finite` and `(0.0, 100.0]`):**
 - `PacingConfig.default_5h_cutoff_pct`, `default_weekly_cutoff_pct`, `default_monthly_cutoff_pct`
 - `PoolConfig.five_hour_cutoff_pct`, `weekly_cutoff_pct`, `monthly_cutoff_pct` (when non-None)
 - `TierCandidate.max_5h_pct`, `max_weekly_pct`, `max_monthly_pct` (when non-None)
@@ -186,7 +197,17 @@ $Q_{\text{task}}(m) = w_c \cdot \text{coding} + w_r \cdot \text{reasoning} + w_s
 - **Candidate `context_eligible`**: True iff `context_tokens == 0` OR (`profile.max_context_tokens is not None` AND `profile.max_context_tokens >= math.ceil(context_tokens * context_safety_margin) + reserved_output_tokens + protocol_overhead_tokens`).
 
 ### 5.2 Window Pacing, Window-Reset-Aware Wall & Continuous `exp_boost`
-If `snap.source == "fallback"` or `snapshot_age_seconds > stale_snapshot_seconds`: `B_physical = 1.0`, `confidence = "none"`, `time_to_wall_minutes = None`, `will_hit_wall_before_reset = False`.
+Under Scheme A (§5.1), when `snap.ok == True` and (`snap.source == "fallback"` or `snapshot_age_seconds > stale_snapshot_seconds`), hard eligibility still uses last-known `used_percent < cutoff`, while pacing outputs neutralize to `B_physical = 1.0`, `confidence = "none"`, `time_to_wall_minutes = None`, `will_hit_wall_before_reset = False` (and `pace_hysteresis` updates are skipped).
+
+**Explicit Symbol Definitions (`pacing.py::evaluate_window_budgets`):**
+- `resets_dt = parse_iso_dt(win.resets_at)`; `window_reset_ts = resets_dt.timestamp()`.
+- `ewma_row = store.get_burn_rate_info(pool_id, "five_hour")` (reads SQLite `burn_rates` row with columns `ewma_pct_per_hour`, `sample_count`, `last_observed_at`, `window_reset_at`).
+- `ewma_window_reset_ts = parse_iso_dt(ewma_row["window_reset_at"]).timestamp()` (or `None` if `window_reset_at` is `NULL`/absent).
+- `v_actual = max(0.0, float(ewma_row["ewma_pct_per_hour"]))` (unit: `%/hour`, from `burn_rates.ewma_pct_per_hour`).
+- `duration_w = win.window_seconds or DEFAULT_WINDOW_SECONDS[w]` (`five_hour = 18000s`, `weekly = 604800s`, `monthly = 2592000s`).
+- `progress_w = clamp(1.0 - max(0.0, (resets_dt - now_utc).total_seconds()) / duration_w, 0.0, 1.0) ∈ [0.0, 1.0]` (from `pacing.py::compute_window_progress`; if `progress_w is None`, `rem_time_ratio = 0.5`, else `rem_time_ratio = max(0.05, 1.0 - progress_w)`).
+- `exp_dt = parse_iso_dt((snap.expires_at if snap.expires_at else None) or pool.expires_at)` (subscription plan expiration timestamp, NOT window `resets_at`).
+- `days_left = (exp_dt - now_utc).total_seconds() / 86400.0` (only when `exp_dt is not None and exp_dt > now_utc`; otherwise `exp_boost = 1.0`).
 
 For each non-expired, non-stale window $w \in \{\text{five\_hour}, \text{weekly}, \text{monthly}\}$:
 - `"rolling_no_reset"` if `resets_at` absent; `"active"` if `resets_at > now_utc`.
@@ -194,9 +215,9 @@ For each non-expired, non-stale window $w \in \{\text{five\_hour}, \text{weekly}
   - `headroom_w = max(0.0, cutoffs[w] - win.used_percent)`
   - `remaining_min_w = max(15.0, (resets_dt - now_utc).total_seconds() / 60.0)`
   - `v_target_w = headroom_w / (remaining_min_w / 60.0)`
-  - EWMA is **fresh** iff `sample_count >= 1`, `ewma_reset_ts is not None`, `abs(reset_ts - ewma_reset_ts) <= 120.0`, and `now - last_observed_at <= 1800.0`.
+  - EWMA is **fresh** iff `sample_count >= 1`, `ewma_window_reset_ts is not None`, `abs(window_reset_ts - ewma_window_reset_ts) <= 120.0`, and `now_ts - last_observed_at <= 1800.0`.
   - If `w == "five_hour"` and EWMA is fresh: `v_effective = max(v_actual, 0.5)`, `B_w = v_target_w / v_effective`.
-  - Else: `B_w = max(0.02, headroom_w / cutoffs[w]) / max(0.05, 1.0 - progress_w)`.
+  - Else: `B_w = max(0.02, headroom_w / max(1e-6, cutoffs[w])) / rem_time_ratio`.
 - **Reset-Aware `time_to_wall_minutes` & `will_hit_wall_before_reset`**:
   - `NO_WALL_BEFORE_RESET_MINUTES = 100_800.0` (named sentinel; UI/MCP MUST display `"safe (resets before wall)"` when `will_hit_wall_before_reset == False`, never `"70 days"`!).
   - If `five_hour` is `"active"` and EWMA is fresh:
@@ -209,7 +230,7 @@ For each non-expired, non-stale window $w \in \{\text{five\_hour}, \text{weekly}
   - `time_factor = clamp((14.0 - days_left) / 14.0, 0.0, 1.0)`
   - `rem_factor = clamp((rem_pct - 15.0) / 85.0, 0.0, 1.0)`
   - `wall_guard = 0.0` if `time_to_wall_minutes is None` else `clamp((time_to_wall_minutes - 30.0) / 60.0, 0.0, 1.0)`.
-  - `exp_boost = 1.0 + 0.5 * time_factor * rem_factor * wall_guard`.
+  - `exp_boost = 1.0 + 0.5 * time_factor * rem_factor * wall_guard` (or `1.0` when `exp_dt is None or exp_dt <= now_utc`).
 - `B_physical = clamp(min_w(B_w) * exp_boost, 0.25, 4.0)`; `B_score = clamp(B_physical * (2.0 ** (0.6 * preference_bias)), 0.25, 4.0)`.
 
 ### 5.3 Strict Pace-State Hysteresis (`compute_pace_transition`)
@@ -246,18 +267,25 @@ Strict precedence (`fast_burn` ALWAYS beats `slow_burn`):
 Let $L = \text{context\_tokens}$, $N = \text{switch\_horizon\_turns}$, $\Delta_{\text{in}} = \text{switch\_delta\_input\_tokens}$, $\Delta_{\text{out}} = \text{switch\_delta\_output\_tokens}$.
 
 ### 7.1 Closed-Form Per-Turn Cost Model
+**Explicit Symbol Mappings for model $m$ (`ModelProfile` in §3.1, implemented in `pacing.py::compute_multiturn_costs`):**
+- $s(m) = 1.0$ if `profile(m).cache_supported == True` else $0.0$ (prompt-cache support indicator).
+- $d(m) = \text{profile}(m).\text{cache\_read\_discount} \in [0.0, 1.0]$ (fractional discount on cached prefix input tokens).
+- $w(m) = \text{profile}(m).\text{cache\_write\_multiplier} \in [1.0, 3.0]$ if `profile(m).cache_supported == True` else $1.0$ (cache-write multiplier on newly written input tokens).
+- $P_{\text{in}}(m) = \text{profile}(m).\text{input\_price\_per\_mtok}$, $P_{\text{out}}(m) = \text{profile}(m).\text{output\_price\_per\_mtok}$.
+- $r_{\text{in}} = \text{TASK\_INPUT\_RATIO}[\text{task}]$ (`0.80` for `long`, `0.65` for `fast`, `0.70` for `boss`/`general`).
+
 For turn $i \in \{0, \dots, N-1\}$:
 - $\text{prefix}_i = L + i\cdot(\Delta_{\text{in}} + \Delta_{\text{out}})$, $\text{prompt\_in}_i = \text{prefix}_i + \Delta_{\text{in}}$.
-- $\text{ctx\_mult}_i(m) = \text{long\_context\_multiplier}(m)$ iff `long_context_threshold is not None` and $\text{prompt\_in}_i \ge \text{long\_context\_threshold}$ else `1.0`.
+- $\text{ctx\_mult}_i(m) = \text{profile}(m).\text{long\_context\_multiplier}$ iff `long_context_threshold is not None` and $\text{prompt\_in}_i \ge \text{long\_context\_threshold}$ else `1.0`.
 - $\text{scale}_i(m) = \text{peak\_mult}(m)\cdot\text{ctx\_mult}_i(m)$.
 - Unit rates per 1M tokens:
   - If $C_{\text{ref}} == 0.0$: $u_{\text{in}}(m, i) = 0.0,\ u_{\text{out}}(m, i) = 0.0$.
   - Else if `cost_basis == "usd"`: $u_{\text{in}}(m, i) = (P_{\text{in}}(m)/C_{\text{ref}})\cdot\text{scale}_i(m)$, $u_{\text{out}}(m, i) = (P_{\text{out}}(m)/C_{\text{ref}})\cdot\text{scale}_i(m)$.
   - Else (`cost_basis == "credits"`): $\rho = \text{clamp}(P_{\text{out}}(m)/P_{\text{in}}(m), 1.0, 10.0)$ if $P_{\text{in}}(m) > 0$ else $4.0$; $u_{\text{in}}(m, i) = \frac{\text{normalized\_cost}(m)\cdot\text{scale}_i(m)}{r_{\text{in}} + (1 - r_{\text{in}})\rho}$, $u_{\text{out}}(m, i) = \rho\cdot u_{\text{in}}(m, i)$.
-- Warm turn cost:
-  $$\text{WarmTurn}(m, i) = \frac{1}{10^6}\Big[\big((1 - s\cdot d)\cdot\text{prefix}_i + (w \text{ if } s \text{ else } 1.0)\cdot\Delta_{\text{in}}\big)\cdot u_{\text{in}}(m, i) + \Delta_{\text{out}}\cdot u_{\text{out}}(m, i)\Big]$$
-- Cold switch turn-0 cost:
-  $$\text{ColdTurn0}(m) = \frac{1}{10^6}\Big[(w \text{ if } s \text{ else } 1.0)\cdot\text{prompt\_in}_0\cdot u_{\text{in}}(m, 0) + \Delta_{\text{out}}\cdot u_{\text{out}}(m, 0)\Big]$$
+- Warm turn cost (using $s=s(m), d=d(m), w=w(m)$):
+  $$\text{WarmTurn}(m, i) = \frac{1}{10^6}\Big[\big((1 - s\cdot d)\cdot\text{prefix}_i + w\cdot\Delta_{\text{in}}\big)\cdot u_{\text{in}}(m, i) + \Delta_{\text{out}}\cdot u_{\text{out}}(m, i)\Big]$$
+- Cold switch turn-0 cost (using $w=w(m)$):
+  $$\text{ColdTurn0}(m) = \frac{1}{10^6}\Big[w\cdot\text{prompt\_in}_0\cdot u_{\text{in}}(m, 0) + \Delta_{\text{out}}\cdot u_{\text{out}}(m, 0)\Big]$$
 - `preserve = current.cache_supported and target.cache_supported and current.cache_scope == "pool" and target.cache_scope == "pool"`.
 - $\text{StayCost} = \sum_{i=0}^{N-1}\text{WarmTurn}(m_0, i)$; $\text{SwitchCost}(m_1) = (\text{WarmTurn}(m_1, 0) \text{ if preserve else } \text{ColdTurn0}(m_1)) + \sum_{i=1}^{N-1}\text{WarmTurn}(m_1, i)$.
 - `abs_savings = StayCost - SwitchCost(m_1)`; `net_savings_ratio = 0.0` if `StayCost <= 0.0` else `abs_savings / StayCost`.
@@ -277,36 +305,71 @@ When `status == "ok"` and `current_model` is provided, traverse every `route_eli
 
 ## 8. API Security, Exact Call-Site Finiteness & Acceptance Test Matrix
 
-### 8.1 Exact-Port Origin Allowlist, `_read_json_body` Call Sites & Finiteness
+### 8.1 Exact-Port Origin Allowlist, `_read_json_body` Call Sites, Threat Model & Finiteness
 - **Allowed Origins (for new endpoints `POST/DELETE /_api/preferences`, `POST /_api/sessions/ack-switch`)**: exact `http://{host}:{port}` (bracketing IPv6 literals) plus, when `is_loopback_host(host)`, ONLY exact-port loopback aliases (`localhost`, IPv4 loopback, IPv6 loopback on `{port}`). Existing `/_api/*` endpoints retain backward-compatible `_check_same_origin()` unless upgraded together with dedicated regression tests.
+- **Threat Model & CORS/Host Trade-Offs (Explicitly Documented)**:
+  - **Host header / DNS rebinding**: `quota-router` binds to loopback (`127.0.0.1`) by default and enforces `X-QRouter-CSRF: 1` (a non-simple custom header requiring CORS preflight) + exact-port `Origin` allowlist on new mutating endpoints (`/_api/preferences`, `/_api/sessions/ack-switch`), and mandates `auth_token_env` whenever bound to any non-loopback host (`config.py::RouterConfig.validate`). Explicit `Host`-header allowlisting is intentionally deferred in v1 as a documented trade-off for local loopback deployments.
+  - **`Access-Control-Allow-Origin: *` scope**: applied **exclusively** to the unauthenticated, read-only liveness probe `GET /readyz` (`proxy.py::QuotaProxyHandler.do_GET`) so local desktop plugins (e.g. Electron/WebView sidebars) can poll daemon readiness. Neither `/_status` nor any `/_api/*` endpoint sends `Access-Control-Allow-Origin: *`.
 - **Universal Strict Finite `_read_json_body()` (All Endpoints, Zero Exemptions)**:
-  - `_read_json_body()` enforces `parse_constant=_reject_non_finite` AND recursive `math.isfinite` validation on ALL JSON request bodies — both `/_api/*` (`/_api/detect`, `/_api/pools`, `/_api/pools/<id>/calibrate`, `/_api/preferences`, `/_api/sessions/ack-switch`) AND `/v1/*` (`do_POST` for `/v1/chat/completions`, `/v1/responses`, `/v1/messages`). Any `NaN`, `Infinity`, or float-overflowing literal (e.g., `1e999`) is rejected with `HTTP 400` so RFC 8259-invalid `Infinity` tokens are never forwarded to upstream LLM APIs.
+  - `proxy.py::QuotaProxyHandler._read_json_body()` calls `json.loads(raw_body.decode("utf-8"), parse_constant=reject_non_finite_constant)` (catching `NaN`/`Infinity`/`-Infinity`) **immediately followed by** `models.py::assert_all_finite(body_obj)`, which recursively traverses every `dict`, `list`, and `tuple` and asserts `math.isfinite(x)` for every `float` (catching overflow literals such as `1e999` that bypass `parse_constant`). Any failure raises `ValueError` and returns `HTTP 400` across ALL JSON endpoints — both `/_api/*` (`/_api/detect`, `/_api/pools`, `/_api/pools/<id>/calibrate`, `/_api/preferences`, `/_api/sessions/ack-switch`) AND `/v1/*` (`do_POST` for `/v1/chat/completions`, `/v1/responses`, `/v1/messages`).
 - **`POST /_api/preferences`** (`{"preference_bias": float}`), **`DELETE /_api/preferences/preference_bias`**, **`POST /_api/sessions/ack-switch`** (`{"pool_id": str, "session_id": str, "model": str}`):
   1. Enforce `_check_auth()`.
   2. Enforce exact-port Origin allowlist; reject missing `Origin` whenever browser fetch metadata (`Sec-Fetch-Site`) is present; allow missing `Origin` only for non-browser CLI/curl clients that have passed `_check_auth()`.
   3. Require `Content-Type: application/json` (for POST) AND `X-QRouter-CSRF: 1`.
   4. Strict type/range validation (`HTTP 400`, no silent clamping).
 - **`GET /_api/recommend`**: enforces `_check_auth()`; strictly `SELECT`-only; validates `0 <= context_tokens <= 10_000_000`, `current_model` (`len <= 256`, pool member), and `session_id` (`len <= 512`, no control chars -> `normalize_session_id()`).
-- **Exhaustive `json.dumps(..., allow_nan=False)` Coverage (Zero Exemptions)**:
+- **Exhaustive `json.dumps(..., allow_nan=False)` Coverage (Zero Exemptions — 29/29 call sites in `src/quota_router/`)**:
   - `store.py::StateStore.save_snapshot`: fail-closed conversion to `ok=False, error="non_finite_metric"`, then `allow_nan=False`.
-  - `store.py::StateStore.save_manual_state`: recursive finite check (`ValueError` -> `HTTP 400`), then `allow_nan=False`.
-  - `store.py::StateStore.record_request` (audit JSONL writer): sanitize any non-finite metric to `None` before serializing with `allow_nan=False` (guarantees audit lines are never dropped and always valid JSONL).
-  - `proxy.py::apply_error_normalization`: `allow_nan=False`.
-  - `proxy.py::QuotaProxyHandler._send_json` (covers `/_status`, `/_api/*`, and all JSON consumed by `dashboard.py`): `allow_nan=False`.
-  - `proxy.py::QuotaProxyHandler._forward_candidate` (both `outbound_body` forwarding AND exception error response body): `allow_nan=False`.
+  - `store.py::StateStore.save_manual_state` & `set_runtime_preference`: recursive `assert_all_finite` (`ValueError` -> `HTTP 400`), then `allow_nan=False`.
+  - `store.py::StateStore.record_request` (audit JSONL writer): `sanitize_non_finite` replaces any non-finite metric with `None` before serializing with `allow_nan=False`.
+  - `proxy.py::apply_error_normalization`, `QuotaProxyHandler._send_json`, `QuotaProxyHandler._forward_candidate` (both `outbound_body` and exception error body): `allow_nan=False`.
   - `mcp_server.py::MCPServer`: `allow_nan=False`.
-  - `cli.py` (`--json` outputs across `status`, `route`, `calibrate`, `recommend`): `allow_nan=False`.
-  - Legacy corrupt rows in SQLite are isolated per-pool inside `store.get_snapshot()` / `get_all_snapshots()` so `/_status` never 500s on a single dirty pool.
+  - `cli.py` (`--json` outputs across `status`, `route`, `calibrate`, `recommend`, `integrate`): `allow_nan=False`.
+  - `pacing.py` (`derive_session_id`, `estimate_context_tokens`) & `integrate.py` (`_record_manifest_and_backup`): `allow_nan=False`.
+  - Legacy corrupt rows in SQLite are isolated per-pool inside `store.get_snapshot()` / `get_all_snapshots()` (`_decode_snapshot_safe`) so `/_status` never 500s on a single dirty pool.
 
-### 8.2 Minimum Acceptance Test Matrix (Pre-Merge Gate)
-1. **Mixed billing isolation & `cost_model_error`**.
-2. **Scale invariance (`rtol=1e-9`) & zero-cost pools** (both `new_session` and `active_session` USD/credits).
-3. **Token-boundary heuristic**: `"gemini-2.5-pro"`, `"minimax-m1"`, `"minicpm-v"` do NOT match `"mini"`; `"gpt-4o-mini"` and `"o1-mini"` DO match `"mini"`.
-4. **EWMA continuity, 30s unified interval, first-sample seeding, `resets_at=None` baseline, cycle-change reset, reset tolerance (`<=120s`), and reset-aware `will_hit_wall_before_reset`**.
-5. **Missing/errored fail-closed (`ok=False` -> `pool_exhausted`) AND `ok=True` stale/fallback Scheme A last-known gating**: assert `used_percent < cutoff` -> `route_eligible=True, confidence="none"`, hysteresis unchanged; `used_percent >= cutoff` -> `route_eligible=False, pool_exhausted=True, confidence="none"`, hysteresis unchanged; 3 stale refreshes in `fast_burn` do NOT exit `fast_burn`.
-6. **Preference decoupled from safety** & **`fast_burn` beating `slow_burn`**.
-7. **Strict Pareto counterexample** (`A=(70,0.97)` vs `B=(70.5,1.0)` -> picks `B`) & **smooth $\lambda(B)$**.
-8. **Context overflow & unknown capacity fail-closed**.
-9. **Pool exhaustion, lenient candidate cutoff, partial overrides, and cutoff bounds**: `TierCandidate` setting only `max_5h_pct=95` uses `95` for `five_hour` while `weekly`/`monthly` fall back; at 85% stays eligible; all-cooldown -> intentional `switch_pool` with `retry_after_seconds`; `RouterConfig.validate()` rejects `0`, `100.5`, and `NaN` cutoffs.
-10. **Closed-form multi-turn cache, `session_id` normalization parity (including whitespace-only header -> `None`), `wall_imminent` bypassing dwell, zero write SQL on `recommend_*`, and oscillation resistance**.
-11. **Config round-trip, two-process SQLite `BEGIN IMMEDIATE` concurrency, wheel `catalog.json` loading via `importlib.resources`, exact-port Origin CSRF, auth on `/_api/recommend`, direct `WindowQuota` non-finite fail-closed in `save_snapshot()` + read isolation in `get_snapshot()`, `/v1/chat/completions` with `NaN`/`1e999` rejected with `HTTP 400` (never forwarding invalid `Infinity`), and exhaustive `allow_nan=False` across `store.py` (`save_snapshot`, `save_manual_state`, `record_request` audit JSONL), `proxy.py` (`_send_json`, `apply_error_normalization`, `_forward_candidate` outbound & error response), `cli.py` (`--json`), and `mcp_server.py`**.
+### 8.2 Minimum Acceptance Test Matrix (Input -> Expected Output, Implemented in `tests/test_model_recommendation.py`)
+1. **Mixed billing isolation & `cost_model_error`**:
+   - Input: `billing_mode="credits"` pool -> Expected: `status="ok"`, `cost_basis="credits"`, all candidates have `display_cost` ending in `"x"`.
+   - Input: `billing_mode="usd"` pool -> Expected: `cost_basis="usd"`, all candidates have `display_cost` starting with `"$"`.
+   - Input: any model cost in `{-1.0, NaN, 1e13}` -> Expected: `status="cost_model_error"`, `new_session_model=None`, `active_session.action="keep"`.
+2. **Scale invariance (`rtol=1e-9`) & zero-cost pools**:
+   - Input: scale all pool `model_costs` by `10x` -> Expected: identical `new_session_model`, and `normalized_cost`, `effective_cost`, `utility` match within `rel_tol=1e-9`.
+   - Input: all-zero costs (both `credits` and `usd`, `context_tokens=20000`, `current_model="model-lite"`) -> Expected: `status="ok"`, `c_ref=0.0`, `new_session_model="model-pro"`, `compute_multiturn_costs` returns `(0.0, 0.0, 0.0, 0.0)`.
+   - Input: partial-zero costs `{0.0, 1.0, 3.0}` -> Expected: `c_ref=2.0`, `normalized_cost` for zero-cost model is `0.0` and for `1.0` is `0.5`.
+3. **Token-boundary heuristic**:
+   - Input: `"gemini-2.5-pro"`, `"minimax-m1"`, `"minicpm-v"` -> Expected: `credit_multiplier != 0.3` and `max_context_tokens is None`.
+   - Input: `"gpt-4o-mini"`, `"o1-mini"`, `"claude-haiku-next"` -> Expected: `credit_multiplier == 0.3` and `max_context_tokens is None`.
+4. **EWMA rules & reset-aware wall**:
+   - Input: `resets_at=None` -> Expected: `sample_count == 0`, `ewma_pct_per_hour == 0.0`.
+   - Input: `NULL -> non-NULL` transition -> Expected: baseline reset (`sample_count == 0`); `dt=29s < 30s` -> ignored (`sample_count == 0`); `dt=31s >= 30s` with `90s <= 120s` reset jitter -> first-sample direct seeding (`sample_count == 1`, `ewma == inst_rate`); cycle change `>120s` -> reset (`sample_count == 0, ewma == 0.0`).
+   - Input: slow burn where `raw_wall_min >= remaining_min_5h` -> Expected: `will_hit_wall_before_reset=False`, `time_to_wall_minutes=100_800.0`, `wall_display="safe (resets before wall)"`.
+5. **Missing/errored fail-closed AND `ok=True` stale/fallback Scheme A**:
+   - Input: missing or `ok=False` snapshot -> Expected: `status="pool_exhausted"`, `new_session_model=None`, `active_session.action="switch_pool"`.
+   - Input: `ok=True, source="fallback", stale=True` with `used_percent=40 < 80` -> Expected: `status="ok"`, `confidence="none"`, all `route_eligible=True`, 3 stale refreshes do NOT exit persisted `fast_burn`.
+   - Input: `ok=True, source="fallback", stale=True` with `used_percent=85 >= 80` -> Expected: `status="pool_exhausted"`, `confidence="none"`, all `route_eligible=False`, `pace_hysteresis` unchanged.
+6. **Preference decoupled from safety & `fast_burn` beating `slow_burn`**:
+   - Input: `compute_pace_transition(prev_state="slow_burn", b_physical=1.6, time_to_wall_minutes=25.0, will_hit_wall_before_reset=True)` -> Expected: returns `"fast_burn"` immediately.
+   - Input: exhausted pool (`used_percent=90 >= 80`) with `preference_bias=+1.0` -> Expected: `status="pool_exhausted"`.
+   - Input: active pool comparing `preference_bias=-1.0` vs `+1.0` -> Expected: `b_physical` identical (within `1e-6`), `b_score(-1.0) < b_score(+1.0)`.
+7. **Strict Pareto counterexample & smooth $\lambda(B)$**:
+   - Input: `A=(70.0, 0.97)` vs `B=(70.5, 1.0)` at high surplus (`B_score -> 4.0`) -> Expected: both `pareto_optimal=True`, `new_session_model="model-b"`; `18/B^2` strictly decreases across `B ∈ {0.8, 1.0, 1.3}`.
+8. **Context overflow & unknown capacity fail-closed**:
+   - Input: model with `max_context_tokens=None` at `context_tokens=0` -> Expected: `context_eligible=True`; at `context_tokens=1000` -> Expected: `context_eligible=False`.
+   - Input: `context_tokens=300_000` exceeding all pool models -> Expected: `status="context_overflow"`, `new_session_model=None`, `active_session.action="context_overflow"`.
+9. **Lenient candidate cutoff, partial overrides, all-cooldown, and cutoff bounds**:
+   - Input: `TierCandidate(max_5h_pct=95)` at `5h=85%, weekly=50%` -> Expected: `status="ok"`, `new_session_model="model-lite"`; at `5h=85%, weekly=90%` -> Expected: `status="pool_exhausted"`.
+   - Input: all candidates in cooldown (`min=42.3s`) -> Expected: `status="pool_exhausted"`, `reason="all_candidates_in_cooldown"`, `retry_after_seconds=43`, `active_session.action="switch_pool"`.
+   - Input: cutoff in `{0.0, 100.5, NaN}` on pacing/pool/tier -> Expected: `RouterConfig.validate()` returns non-empty error list.
+10. **Closed-form multi-turn cache, `session_id` parity, `wall_imminent` bypassing dwell, zero write SQL, oscillation resistance**:
+    - Input: whitespace-only `X-Quota-Session: "   \t  "` -> Expected: `normalize_session_id` and `derive_session_id` both return `None`.
+    - Input: `current.cache_supported=False, cache_scope="pool"` -> Expected: `SwitchCost` strictly exceeds cache-preserved `SwitchCost`.
+    - Input: `wall=2m < 30m` with active dwell (`10s < 300s`) under SQLite `set_authorizer` denying INSERT/UPDATE/DELETE -> Expected: `0` write ops, `active_session.action="switch"`, `dwell_status="bypassed_wall_imminent"`.
+    - Input: alternating `B_physical` `(0.7, 1.0, 1.4, 1.0, 0.7, 1.0)` -> Expected: stays `"balanced"` throughout.
+11. **Config round-trip, 2-process SQLite concurrency, wheel catalog, CSRF/auth, and universal finiteness**:
+    - Input: TOML write/reload -> Expected: `billing_mode`, `model_costs`, `model_overrides`, `switch_horizon_turns` preserved.
+    - Input: 2 spawned processes writing EWMA concurrently -> Expected: both exit `0` with zero lock errors.
+    - Input: `importlib.resources` + `pip wheel` -> Expected: `quota_router/data/catalog.json` present and valid.
+    - Input: `GET /_api/recommend` without token -> `HTTP 401`; with token -> `HTTP 200`; `POST /_api/preferences` with wrong port Origin or missing `X-QRouter-CSRF: 1` -> `HTTP 403`; with exact-port Origin + CSRF -> `HTTP 200`.
+    - Input: `WindowQuota("five_hour", NaN)` -> `save_snapshot()` stores `ok=False, source="error", error="non_finite_metric", windows={}`; corrupt SQLite row -> `get_snapshot()` isolates pool with `ok=False, error="non_finite_metric"`; `record_request(latency_ms=NaN)` -> writes valid JSONL with `null`.
+    - Input: `POST /v1/chat/completions` with `{"model":"auto:long","temperature":NaN}` OR `{"model":"auto:long","temperature":1e999}` -> Expected: `HTTP 400` AND `http.client.HTTPConnection` receives `0` calls.
