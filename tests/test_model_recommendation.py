@@ -34,20 +34,31 @@ from quota_router.proxy import QuotaProxyHandler, QuotaProxyServer, apply_error_
 from quota_router.store import StateStore
 
 
-def _worker_concurrent_ewma(db_path: str, count: int) -> None:
+def _worker_concurrent_ewma(db_path: str, count: int, worker_id: int = 0) -> None:
     store = StateStore(db_path)
     try:
         t0 = 1_750_000_000.0
         reset_iso = datetime.fromtimestamp(t0 + 18000, tz=timezone.utc).isoformat()
         for i in range(count):
+            ts = t0 + (i * 2 + worker_id) * 60.0
             store.save_snapshot(
                 QuotaSnapshot(
                     "p_conc",
                     True,
                     "api",
-                    windows={"five_hour": WindowQuota("five_hour", float(i % 50), resets_at=reset_iso)},
+                    windows={"five_hour": WindowQuota("five_hour", float(min(49, i + 1)), resets_at=reset_iso)},
                 ),
-                now_ts=t0 + i * 60.0,
+                now_ts=ts,
+            )
+            store.record_request(
+                protocol="chat_completions",
+                tier="long",
+                pool_id="p_conc",
+                model="model-std",
+                upstream_model="upstream/std",
+                status_code=200,
+                latency_ms=10.0,
+                now_ts=ts,
             )
     finally:
         store.close()
@@ -751,11 +762,11 @@ class TestModelRecommendationV9(unittest.TestCase):
 
     def test_gate11c_two_process_sqlite_concurrency(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            # Brand-new DB path (cold-start WAL init + concurrent BEGIN IMMEDIATE EWMA writes)
+            # Brand-new DB path (cold-start WAL init + concurrent BEGIN IMMEDIATE EWMA & event writes)
             db_path = str(Path(tmp) / "conc.db")
             ctx = multiprocessing.get_context("spawn")
-            p1 = ctx.Process(target=_worker_concurrent_ewma, args=(db_path, 25))
-            p2 = ctx.Process(target=_worker_concurrent_ewma, args=(db_path, 25))
+            p1 = ctx.Process(target=_worker_concurrent_ewma, args=(db_path, 25, 0))
+            p2 = ctx.Process(target=_worker_concurrent_ewma, args=(db_path, 25, 1))
             p1.start()
             p2.start()
             p1.join(timeout=15)
@@ -767,6 +778,11 @@ class TestModelRecommendationV9(unittest.TestCase):
                 snap = store.get_snapshot("p_conc")
                 self.assertIsNotNone(snap)
                 self.assertTrue(snap.ok)
+                br = store.get_burn_rate_info("p_conc", "five_hour")
+                self.assertIsNotNone(br)
+                self.assertGreaterEqual(br["sample_count"], 1)
+                events = store.get_recent_events(limit=100)
+                self.assertEqual(len(events), 50)  # 25 * 2 concurrent writes, zero lost updates
             finally:
                 store.close()
 
