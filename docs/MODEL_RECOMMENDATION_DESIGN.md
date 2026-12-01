@@ -1,17 +1,17 @@
-# Design Specification (v11): Burn-Rate-Aware Per-Pool Model Recommendation Engine
+# Design Specification (v12): Burn-Rate-Aware Per-Pool Model Recommendation Engine
 
-> **Document Status:** **Implemented Specification (v11).** The implementation was committed at `cf6e542` (on top of pre-feature baseline `16b2515`). This v11 document aligns the specification, symbol definitions, acceptance expectations, and threat-model trade-offs with HEAD; remaining unimplemented code deltas against this v11 spec: **0** (all 68 unit tests including the 11 gates in `tests/test_model_recommendation.py` pass).
+> **Document Status:** **Implemented Specification (v12).** Core implementation was committed at `cf6e542` (on top of baseline `16b2515`), with cold-start SQLite initialization concurrency hardening (`store.py::_init_schema`) and split Gate 11a–11g test isolation added in the v12 commit. Verified on Python 3.11 (`unittest discover -s tests`: 74 tests, including 17 methods across Gates 1–11g; Gate 11c cold-start two-process WAL concurrency verified 20/20 consecutive runs).
 >
 > **Scope (v1):** **Advisory-only.** This engine computes transparent, mathematically grounded per-pool model recommendations for Web Console, CLI, and MCP. It does **not** silently rewrite `PacingRouter.route()` model selection or break existing sticky session pins; `X-Model-Override`, `X-Pool-Override`, and explicit concrete model requests retain full precedence. `recommend_all_pools()` returns independent per-pool advisories (each pool has its own $C_{\text{ref}}$, so cross-pool `normalized_cost` values are never compared directly).
 
-### Baseline (`16b2515`) vs. Implemented (`cf6e542` / v11 Spec) Boundary
+### Baseline (`16b2515`) vs. Implemented (v12 Spec) Boundary
 
-| Area | Baseline (`16b2515`) | Implemented (`cf6e542` / v11 Spec) | Code Anchor |
+| Area | Baseline (`16b2515`) | Implemented (v12 Spec) | Code Anchor |
 |---|---|---|---|
 | JSON request finiteness | Plain `json.loads`; accepted `NaN`/`Infinity`/`1e999`. | `parse_constant=reject_non_finite_constant` + recursive `assert_all_finite(body_obj)` (traverses nested `dict`/`list`/`tuple` and checks `math.isfinite` on every `float`) -> `HTTP 400` on ALL endpoints (`/_api/*` and `/v1/*`). | `proxy.py::QuotaProxyHandler._read_json_body`, `models.py::assert_all_finite` |
 | `json.dumps` finiteness | Default `allow_nan=True` (0 call sites passed `allow_nan=False`). | Universal `allow_nan=False` across all 29 `json.dumps` call sites in `src/quota_router/` (0 exemptions). | Enumerated in §8.1 |
 | Cutoff & config bounds | Validated non-loopback auth, tier pool refs, and `base_url`; no cutoff range checks. | Finite `(0.0, 100.0]` range validation for all 9 cutoff fields + all new `PacingConfig`/`PoolConfig` bounds. | `config.py::RouterConfig.validate` |
-| SQLite atomicity & EWMA | Implicit transactions; plain `json.loads` on reads; `MIN_BURN_DT_HOURS`. | `isolation_level=None` + `BEGIN IMMEDIATE`; `MIN_EWMA_INTERVAL_SECONDS = 30.0`; fail-closed `save_snapshot()` + per-pool read isolation in `get_snapshot()`/`get_all_snapshots()`. | `store.py::StateStore._tx_immediate`, `save_snapshot`, `_decode_snapshot_safe` |
+| SQLite atomicity, init concurrency & EWMA | Implicit transactions; plain `json.loads` on reads; `MIN_BURN_DT_HOURS`. | `PRAGMA busy_timeout=5000` first + bounded `SQLITE_BUSY` retry on `PRAGMA journal_mode=WAL` & initial DDL; `isolation_level=None` + `BEGIN IMMEDIATE`; `MIN_EWMA_INTERVAL_SECONDS = 30.0`; fail-closed `save_snapshot()` + per-pool read isolation in `get_snapshot()`/`get_all_snapshots()`. | `store.py::StateStore._init_schema`, `_run_with_busy_retry`, `_tx_immediate`, `save_snapshot`, `_decode_snapshot_safe` |
 
 ## 1. Problem Statement & Design Goals
 
@@ -94,7 +94,7 @@ This design adds a per-pool advisory engine that answers:
     - **Proxy (`derive_session_id()` in `pacing.py`) & CLI (`qrouter recommend --session`)**: strip header value *before* truthiness check (`val = (lowered.get(key) or "").strip(); if val: return normalize_session_id(val)`). Never reject upstream proxy traffic on overlong/special-char headers — hash deterministically via `normalize_session_id()`.
 
 - **Idempotent SQLite Schema, Explicit Transactions & EWMA Rules (`store.py`)**:
-  1. **Connection & Transactions**: open SQLite with `isolation_level=None` (autocommit) and use a context manager wrapping multi-statement writes in `BEGIN IMMEDIATE ... COMMIT` (with `ROLLBACK` on exception), eliminating both implicit-transaction conflicts and cross-process read-modify-write lost updates on `burn_rates` / `pace_hysteresis`.
+  1. **Connection, Initialization Concurrency Contract & Transactions**: open SQLite with `isolation_level=None` (autocommit), execute `PRAGMA busy_timeout=5000` as the **first** statement on every connection, and wrap both `PRAGMA journal_mode=WAL` and initial schema DDL (`BEGIN IMMEDIATE`) in a bounded retry loop (`_run_with_busy_retry`, up to 25 attempts with capped linear backoff `min(0.25s, 0.02s * attempt)`) on transient `sqlite3.OperationalError` (`locked`/`busy`), re-raising only if retries are exhausted (handling the SQLite cold-start WAL exclusive-lock race where C-level `busy_timeout` does not wait). Wrap all runtime multi-statement writes in explicit `BEGIN IMMEDIATE ... COMMIT` (with `ROLLBACK` on exception), eliminating implicit-transaction conflicts and cross-process read-modify-write lost updates on `burn_rates` / `pace_hysteresis`.
   2. **`burn_rates` migration & EWMA rules**:
      - Inspect `PRAGMA table_info(burn_rates)` and `ALTER TABLE` each missing column (`sample_count INTEGER NOT NULL DEFAULT 0`, `last_observed_at REAL`, `window_reset_at TEXT`) inside `try ... except sqlite3.OperationalError` ignoring `"duplicate column name"`. Legacy rows backfill `sample_count = 0` (never fresh).
      - Replace `MIN_BURN_DT_HOURS` with a single constant `MIN_EWMA_INTERVAL_SECONDS = 30.0`.
@@ -366,10 +366,11 @@ When `status == "ok"` and `current_model` is provided, traverse every `route_eli
     - Input: `current.cache_supported=False, cache_scope="pool"` -> Expected: `SwitchCost` strictly exceeds cache-preserved `SwitchCost`.
     - Input: `wall=2m < 30m` with active dwell (`10s < 300s`) under SQLite `set_authorizer` denying INSERT/UPDATE/DELETE -> Expected: `0` write ops, `active_session.action="switch"`, `dwell_status="bypassed_wall_imminent"`.
     - Input: alternating `B_physical` `(0.7, 1.0, 1.4, 1.0, 0.7, 1.0)` -> Expected: stays `"balanced"` throughout.
-11. **Config round-trip, 2-process SQLite concurrency, wheel catalog, CSRF/auth, and universal finiteness**:
-    - Input: TOML write/reload -> Expected: `billing_mode`, `model_costs`, `model_overrides`, `switch_horizon_turns` preserved.
-    - Input: 2 spawned processes writing EWMA concurrently -> Expected: both exit `0` with zero lock errors.
-    - Input: `importlib.resources` + `pip wheel` -> Expected: `quota_router/data/catalog.json` present and valid.
-    - Input: `GET /_api/recommend` without token -> `HTTP 401`; with token -> `HTTP 200`; `POST /_api/preferences` with wrong port Origin or missing `X-QRouter-CSRF: 1` -> `HTTP 403`; with exact-port Origin + CSRF -> `HTTP 200`.
-    - Input: `WindowQuota("five_hour", NaN)` -> `save_snapshot()` stores `ok=False, source="error", error="non_finite_metric", windows={}`; corrupt SQLite row -> `get_snapshot()` isolates pool with `ok=False, error="non_finite_metric"`; `record_request(latency_ms=NaN)` -> writes valid JSONL with `null`.
-    - Input: `POST /v1/chat/completions` with `{"model":"auto:long","temperature":NaN}` OR `{"model":"auto:long","temperature":1e999}` -> Expected: `HTTP 400` AND `http.client.HTTPConnection` receives `0` calls.
+11. **Config round-trip, 2-process SQLite concurrency, wheel catalog, CSRF/auth, and universal finiteness (split into 7 independent test methods `test_gate11a`–`test_gate11g` so concurrency checks never mask security/finiteness assertions)**:
+    - `11a` Input: TOML write/reload -> Expected: `billing_mode`, `model_costs`, `model_overrides`, `switch_horizon_turns` preserved.
+    - `11b` Input: `importlib.resources` + `pip wheel` -> Expected: `quota_router/data/catalog.json` present and valid.
+    - `11c` Input: 2 spawned processes calling `StateStore(brand_new_db_path)` and writing 25 EWMA snapshots concurrently -> Expected: both exit `0` with zero `database is locked` errors and readable `ok=True` snapshot.
+    - `11d` Input: `WindowQuota("five_hour", NaN)` -> `save_snapshot()` stores `ok=False, source="error", error="non_finite_metric", windows={}`; corrupt SQLite row -> `get_snapshot()` isolates pool with `ok=False, error="non_finite_metric"`; `save_manual_state(..., Inf)` raises `ValueError`; `record_request(latency_ms=NaN)` -> writes valid JSONL with `null`.
+    - `11e` Input: `GET /_api/recommend` without token -> `HTTP 401`; with token -> `HTTP 200`; `POST /_api/preferences` with wrong port Origin or missing `X-QRouter-CSRF: 1` -> `HTTP 403`; with exact-port Origin + CSRF -> `HTTP 200`; `POST /v1/chat/completions` with `{"model":"auto:long","temperature":NaN}` OR `{"model":"auto:long","temperature":1e999}` -> Expected: `HTTP 400` AND `http.client.HTTPConnection` receives `0` calls.
+    - `11f` Input: MCP `recommend_pool_models` with valid args -> `result`; with `context_tokens=NaN` -> JSON-RPC `error`.
+    - `11g` Input: `qrouter recommend --pool pool_a --json` -> exit `0` + strict RFC 8259 JSON; `DASHBOARD_HTML` contains `pref-slider`, `X-QRouter-CSRF`, `pareto-table`, and zero `innerHTML`.

@@ -729,19 +729,12 @@ class TestModelRecommendationV9(unittest.TestCase):
             store.close()
 
     # ------------------------------------------------------------------
-    # Gate 11: Config round-trip, 2-process SQLite concurrency, wheel catalog,
-    #          exact-port CSRF, auth on /_api/recommend, universal finiteness
-    #          & allow_nan=False across store/proxy/cli/mcp
+    # Gate 11a-11g (Split into 7 independent tests so 11d-11g never skip on 11c)
     # ------------------------------------------------------------------
-    def test_gate11_roundtrip_concurrency_catalog_security_and_finiteness(self) -> None:
+    def test_gate11a_config_toml_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-
-            # 11a. Config TOML round-trip
-            db_path = str(tmp_path / "conc.db")
-            cfg_path = tmp_path / "config.toml"
+            cfg_path = Path(tmp) / "config.toml"
             cfg = load_config_from_dict(_base_config_dict())
-            cfg.server.state_db = db_path
             cfg.config_path = str(cfg_path)
             write_config_toml(cfg, cfg_path)
             reloaded = load_config(cfg_path)
@@ -750,13 +743,16 @@ class TestModelRecommendationV9(unittest.TestCase):
             self.assertEqual(reloaded.pools["pool_a"].model_overrides["model-pro"]["coding"], 95)
             self.assertEqual(reloaded.pacing.switch_horizon_turns, 4)
 
-            # 11b. importlib.resources catalog loading
-            raw_cat = importlib.resources.files("quota_router").joinpath("data/catalog.json").read_text(encoding="utf-8")
-            cat_data = json.loads(raw_cat)
-            self.assertIn("models", cat_data)
-            self.assertGreaterEqual(len(cat_data["models"]), 5)
+    def test_gate11b_catalog_importlib_resources(self) -> None:
+        raw_cat = importlib.resources.files("quota_router").joinpath("data/catalog.json").read_text(encoding="utf-8")
+        cat_data = json.loads(raw_cat)
+        self.assertIn("models", cat_data)
+        self.assertGreaterEqual(len(cat_data["models"]), 5)
 
-            # 11c. Two-process SQLite BEGIN IMMEDIATE concurrency
+    def test_gate11c_two_process_sqlite_concurrency(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # Brand-new DB path (cold-start WAL init + concurrent BEGIN IMMEDIATE EWMA writes)
+            db_path = str(Path(tmp) / "conc.db")
             ctx = multiprocessing.get_context("spawn")
             p1 = ctx.Process(target=_worker_concurrent_ewma, args=(db_path, 25))
             p2 = ctx.Process(target=_worker_concurrent_ewma, args=(db_path, 25))
@@ -766,10 +762,19 @@ class TestModelRecommendationV9(unittest.TestCase):
             p2.join(timeout=15)
             self.assertEqual(p1.exitcode, 0)
             self.assertEqual(p2.exitcode, 0)
+            store = StateStore(db_path)
+            try:
+                snap = store.get_snapshot("p_conc")
+                self.assertIsNotNone(snap)
+                self.assertTrue(snap.ok)
+            finally:
+                store.close()
 
-            # 11d. Direct WindowQuota non-finite fail-closed in save_snapshot + corrupt-row read isolation + audit JSONL sanitization
+    def test_gate11d_non_finite_store_isolation_and_audit_jsonl(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
             audit_path = str(tmp_path / "audit.jsonl")
-            store = StateStore(db_path, audit_log_path=audit_path)
+            store = StateStore(str(tmp_path / "state.db"), audit_log_path=audit_path)
             try:
                 store.save_snapshot(
                     QuotaSnapshot("pool_nan", True, "api", windows={"five_hour": WindowQuota("five_hour", float("nan"))}),
@@ -792,7 +797,7 @@ class TestModelRecommendationV9(unittest.TestCase):
                 self.assertFalse(sn_corrupt.ok)
                 self.assertEqual(sn_corrupt.error, "non_finite_metric")
 
-                # save_manual_state rejects NaN
+                # save_manual_state rejects NaN/Inf
                 with self.assertRaises(ValueError):
                     store.save_manual_state("pool_a", {"five_hour_pct": float("inf")})
 
@@ -809,93 +814,121 @@ class TestModelRecommendationV9(unittest.TestCase):
                 audit_lines = Path(audit_path).read_text(encoding="utf-8").strip().splitlines()
                 self.assertEqual(len(audit_lines), 1)
                 json.loads(audit_lines[0], parse_constant=lambda x: (_ for _ in ()).throw(ValueError(x)))
-
-                # 11e. HTTP Proxy: auth on /_api/recommend, exact-port Origin CSRF, /v1 NaN/1e999 -> HTTP 400 (0 upstream calls)
-                cfg.server.auth_token_env = "QROUTER_TEST_GATE11_TOKEN"
-                os.environ["QROUTER_TEST_GATE11_TOKEN"] = "secret-gate11"
-                try:
-                    store.save_snapshot(
-                        QuotaSnapshot("pool_a", True, "api", fetched_at=self.now.isoformat(), windows={"five_hour": WindowQuota("five_hour", 30.0, resets_at=self.reset_5h)}),
-                        now_ts=self.now.timestamp(),
-                    )
-                    router = PacingRouter(cfg, store)
-                    srv = _MockServer(cfg, store, router)
-                    auth_hdr = {"Authorization": "Bearer secret-gate11"}
-
-                    # Unauthenticated /_api/recommend -> 401
-                    st, _, _ = _invoke_handler(srv, "GET", "/_api/recommend?pool=pool_a")
-                    self.assertEqual(st, 401)
-                    st, _, b_rec = _invoke_handler(srv, "GET", "/_api/recommend?pool=pool_a", headers=auth_hdr)
-                    self.assertEqual(st, 200)
-                    self.assertEqual(json.loads(b_rec)["status"], "ok")
-
-                    # Exact-port Origin CSRF on POST /_api/preferences
-                    bad_port_origin = "http://" + "127.0.0.1" + ":9999"
-                    good_origin = "http://" + "127.0.0.1" + ":18765"
-                    st, _, _ = _invoke_handler(
-                        srv,
-                        "POST",
-                        "/_api/preferences",
-                        headers={**auth_hdr, "Origin": bad_port_origin, "Content-Type": "application/json", "X-QRouter-CSRF": "1"},
-                        body=b'{"preference_bias": 0.5}',
-                    )
-                    self.assertEqual(st, 403)
-                    # Missing X-QRouter-CSRF -> 403
-                    st, _, _ = _invoke_handler(
-                        srv,
-                        "POST",
-                        "/_api/preferences",
-                        headers={**auth_hdr, "Origin": good_origin, "Content-Type": "application/json"},
-                        body=b'{"preference_bias": 0.5}',
-                    )
-                    self.assertEqual(st, 403)
-                    # Valid exact-port Origin + CSRF + JSON -> 200
-                    st, _, _ = _invoke_handler(
-                        srv,
-                        "POST",
-                        "/_api/preferences",
-                        headers={**auth_hdr, "Origin": good_origin, "Content-Type": "application/json", "X-QRouter-CSRF": "1"},
-                        body=b'{"preference_bias": 0.5}',
-                    )
-                    self.assertEqual(st, 200)
-
-                    # /v1/chat/completions with NaN / 1e999 -> HTTP 400 AND 0 upstream calls
-                    with patch("http.client.HTTPConnection") as mock_conn:
-                        for bad_json in (b'{"model":"auto:long","temperature":NaN}', b'{"model":"auto:long","temperature":1e999}'):
-                            st, _, _ = _invoke_handler(
-                                srv,
-                                "POST",
-                                "/v1/chat/completions",
-                                headers={**auth_hdr, "Content-Type": "application/json"},
-                                body=bad_json,
-                            )
-                            self.assertEqual(st, 400)
-                        mock_conn.assert_not_called()
-
-                    # 11f. MCP server recommend_pool_models, ack_model_switch & non-finite rejection
-                    mcp = MCPServer(cfg, store)
-                    resp_mcp = mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "recommend_pool_models", "arguments": {"pool_id": "pool_a"}}})
-                    self.assertIn("result", resp_mcp)
-                    resp_bad = mcp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "recommend_pool_models", "arguments": {"pool_id": "pool_a", "context_tokens": float("nan")}}})
-                    self.assertIn("error", resp_bad)
-
-                    # 11g. CLI recommend --json produces strict RFC 8259 JSON
-                    buf = io.StringIO()
-                    with patch("sys.stdout", buf):
-                        rc = cli_main(["--config", str(cfg_path), "recommend", "--pool", "pool_a", "--json"])
-                    self.assertEqual(rc, 0)
-                    parsed_cli = json.loads(buf.getvalue(), parse_constant=lambda x: (_ for _ in ()).throw(ValueError(x)))
-                    self.assertEqual(parsed_cli["pool_id"], "pool_a")
-
-                    # 11h. Dashboard has preference slider, Pareto table, X-QRouter-CSRF, and ZERO innerHTML
-                    self.assertNotIn("innerHTML", DASHBOARD_HTML)
-                    self.assertIn("pref-slider", DASHBOARD_HTML)
-                    self.assertIn("X-QRouter-CSRF", DASHBOARD_HTML)
-                    self.assertIn("pareto-table", DASHBOARD_HTML)
-                finally:
-                    os.environ.pop("QROUTER_TEST_GATE11_TOKEN", None)
             finally:
                 store.close()
+
+    def test_gate11e_proxy_auth_csrf_and_v1_finiteness(self) -> None:
+        cfg = load_config_from_dict(_base_config_dict())
+        cfg.server.auth_token_env = "QROUTER_TEST_GATE11_TOKEN"
+        os.environ["QROUTER_TEST_GATE11_TOKEN"] = "secret-gate11"
+        store = StateStore(":memory:")
+        try:
+            store.save_snapshot(
+                QuotaSnapshot("pool_a", True, "api", fetched_at=self.now.isoformat(), windows={"five_hour": WindowQuota("five_hour", 30.0, resets_at=self.reset_5h)}),
+                now_ts=self.now.timestamp(),
+            )
+            router = PacingRouter(cfg, store)
+            srv = _MockServer(cfg, store, router)
+            auth_hdr = {"Authorization": "Bearer secret-gate11"}
+
+            # Unauthenticated /_api/recommend -> 401
+            st, _, _ = _invoke_handler(srv, "GET", "/_api/recommend?pool=pool_a")
+            self.assertEqual(st, 401)
+            st, _, b_rec = _invoke_handler(srv, "GET", "/_api/recommend?pool=pool_a", headers=auth_hdr)
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(b_rec)["status"], "ok")
+
+            # Exact-port Origin CSRF on POST /_api/preferences
+            bad_port_origin = "http://" + "127.0.0.1" + ":9999"
+            good_origin = "http://" + "127.0.0.1" + ":18765"
+            st, _, _ = _invoke_handler(
+                srv,
+                "POST",
+                "/_api/preferences",
+                headers={**auth_hdr, "Origin": bad_port_origin, "Content-Type": "application/json", "X-QRouter-CSRF": "1"},
+                body=b'{"preference_bias": 0.5}',
+            )
+            self.assertEqual(st, 403)
+            # Missing X-QRouter-CSRF -> 403
+            st, _, _ = _invoke_handler(
+                srv,
+                "POST",
+                "/_api/preferences",
+                headers={**auth_hdr, "Origin": good_origin, "Content-Type": "application/json"},
+                body=b'{"preference_bias": 0.5}',
+            )
+            self.assertEqual(st, 403)
+            # Valid exact-port Origin + CSRF + JSON -> 200
+            st, _, _ = _invoke_handler(
+                srv,
+                "POST",
+                "/_api/preferences",
+                headers={**auth_hdr, "Origin": good_origin, "Content-Type": "application/json", "X-QRouter-CSRF": "1"},
+                body=b'{"preference_bias": 0.5}',
+            )
+            self.assertEqual(st, 200)
+
+            # /v1/chat/completions with NaN / 1e999 -> HTTP 400 AND 0 upstream calls
+            with patch("http.client.HTTPConnection") as mock_conn:
+                for bad_json in (b'{"model":"auto:long","temperature":NaN}', b'{"model":"auto:long","temperature":1e999}'):
+                    st, _, _ = _invoke_handler(
+                        srv,
+                        "POST",
+                        "/v1/chat/completions",
+                        headers={**auth_hdr, "Content-Type": "application/json"},
+                        body=bad_json,
+                    )
+                    self.assertEqual(st, 400)
+                mock_conn.assert_not_called()
+        finally:
+            os.environ.pop("QROUTER_TEST_GATE11_TOKEN", None)
+            store.close()
+
+    def test_gate11f_mcp_recommend_and_finiteness(self) -> None:
+        cfg = load_config_from_dict(_base_config_dict())
+        store = StateStore(":memory:")
+        try:
+            store.save_snapshot(
+                QuotaSnapshot("pool_a", True, "api", fetched_at=self.now.isoformat(), windows={"five_hour": WindowQuota("five_hour", 30.0, resets_at=self.reset_5h)}),
+                now_ts=self.now.timestamp(),
+            )
+            mcp = MCPServer(cfg, store)
+            resp_mcp = mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "recommend_pool_models", "arguments": {"pool_id": "pool_a"}}})
+            self.assertIn("result", resp_mcp)
+            resp_bad = mcp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "recommend_pool_models", "arguments": {"pool_id": "pool_a", "context_tokens": float("nan")}}})
+            self.assertIn("error", resp_bad)
+        finally:
+            store.close()
+
+    def test_gate11g_cli_recommend_json_and_dashboard_dom(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = str(tmp_path / "cli.db")
+            cfg_path = tmp_path / "config.toml"
+            cfg = load_config_from_dict(_base_config_dict())
+            cfg.server.state_db = db_path
+            cfg.config_path = str(cfg_path)
+            write_config_toml(cfg, cfg_path)
+            store = StateStore(db_path)
+            try:
+                store.save_snapshot(
+                    QuotaSnapshot("pool_a", True, "api", fetched_at=self.now.isoformat(), windows={"five_hour": WindowQuota("five_hour", 30.0, resets_at=self.reset_5h)}),
+                    now_ts=self.now.timestamp(),
+                )
+            finally:
+                store.close()
+
+            buf = io.StringIO()
+            with patch("sys.stdout", buf):
+                rc = cli_main(["--config", str(cfg_path), "recommend", "--pool", "pool_a", "--json"])
+            self.assertEqual(rc, 0)
+            parsed_cli = json.loads(buf.getvalue(), parse_constant=lambda x: (_ for _ in ()).throw(ValueError(x)))
+            self.assertEqual(parsed_cli["pool_id"], "pool_a")
+
+            self.assertNotIn("innerHTML", DASHBOARD_HTML)
+            self.assertIn("pref-slider", DASHBOARD_HTML)
+            self.assertIn("X-QRouter-CSRF", DASHBOARD_HTML)
+            self.assertIn("pareto-table", DASHBOARD_HTML)
 
 
 if __name__ == "__main__":

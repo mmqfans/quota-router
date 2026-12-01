@@ -70,11 +70,32 @@ class StateStore:
                     pass
                 raise
 
+    @staticmethod
+    def _is_busy_error(exc: sqlite3.OperationalError) -> bool:
+        msg = str(exc).lower()
+        return "locked" in msg or "busy" in msg
+
+    def _run_with_busy_retry(self, fn: Any, *, max_attempts: int = 25) -> Any:
+        """Bounded retry loop for SQLITE_BUSY / 'database is locked' during cold-start WAL/DDL init."""
+        for attempt in range(max_attempts):
+            try:
+                return fn()
+            except sqlite3.OperationalError as exc:
+                if not self._is_busy_error(exc) or attempt + 1 >= max_attempts:
+                    raise
+                time.sleep(min(0.25, 0.02 * (attempt + 1)))
+
     def _init_schema(self) -> None:
         with self._lock:
-            self._conn.execute("PRAGMA journal_mode=WAL")
+            # Always configure busy_timeout FIRST on every new connection
             self._conn.execute("PRAGMA busy_timeout=5000")
-            with self._tx_immediate():
+            # Transitioning a brand-new DB to WAL requires an exclusive lock where SQLite's
+            # C-level busy handler can return SQLITE_BUSY immediately; wrap with bounded retry.
+            self._run_with_busy_retry(lambda: self._conn.execute("PRAGMA journal_mode=WAL"))
+            self._run_with_busy_retry(self._create_tables_immediate_locked)
+
+    def _create_tables_immediate_locked(self) -> None:
+        with self._tx_immediate():
                 self._conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS quota_snapshots (
