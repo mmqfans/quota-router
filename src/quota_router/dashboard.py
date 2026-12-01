@@ -32,8 +32,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .card-actions { display: flex; gap: 6px; margin-top: 12px; flex-wrap: wrap; }
   .badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; font-weight: 600; }
   .ok { background: rgba(34,197,94,.18); color: var(--green); }
+  .info { background: rgba(56,189,248,.18); color: var(--blue); }
   .warn { background: rgba(245,158,11,.18); color: var(--amber); }
   .err { background: rgba(239,68,68,.18); color: var(--red); }
+  .pref-bar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; margin-bottom: 16px; }
+  .pref-bar input[type=range] { width: 180px; accent-color: var(--blue); }
+  .rec-box { margin-top: 10px; padding: 9px 10px; background: rgba(15,23,42,.55); border: 1px solid var(--border); border-radius: 8px; font-size: 12px; }
+  .rec-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 4px; }
+  .pareto-table { margin-top: 6px; font-size: 11px; }
+  .pareto-table th, .pareto-table td { padding: 4px 6px; }
   .bar-row { margin: 8px 0; }
   .bar-label { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
   .bar-track { height: 8px; background: #0f172a; border-radius: 999px; overflow: hidden; }
@@ -75,6 +82,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <button id="btn-refresh-all">刷新全部额度</button>
   </div>
 </header>
+
+<div class="pref-bar">
+  <span style="font-size:13px;font-weight:600;">模型偏好滑块</span>
+  <span class="meta">省额度 (-1.0)</span>
+  <input type="range" id="pref-slider" min="-1.0" max="1.0" step="0.1" value="0.0" />
+  <span class="meta">优先质量 (+1.0)</span>
+  <span class="badge info mono" id="pref-val">0.0</span>
+  <button type="button" class="sm" id="btn-pref-reset">重置默认</button>
+  <span class="meta">（仅影响推荐权衡，绝不覆盖安全限流与撞墙保护）</span>
+</div>
 
 <div class="section-title">套餐与额度池</div>
 <div class="grid" id="pools"></div>
@@ -393,11 +410,65 @@ document.getElementById('btn-refresh-all').onclick = async () => {
   refresh();
 };
 
+let prefDebounceTimer = null;
+let prefDragging = false;
+const prefSlider = document.getElementById('pref-slider');
+const prefValEl = document.getElementById('pref-val');
+if (prefSlider) {
+  prefSlider.oninput = () => {
+    prefDragging = true;
+    const val = Number(prefSlider.value);
+    prefValEl.textContent = val.toFixed(1);
+    if (prefDebounceTimer) clearTimeout(prefDebounceTimer);
+    prefDebounceTimer = setTimeout(async () => {
+      try {
+        const res = await fetch('/_api/preferences', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-QRouter-CSRF': '1' },
+          body: JSON.stringify({ preference_bias: val }),
+        });
+        if (res.ok) {
+          toast(`已更新模型偏好: ${val.toFixed(1)}`);
+          refresh();
+        } else {
+          const err = await res.json().catch(() => ({}));
+          toast('偏好更新失败: ' + ((err.error && err.error.message) || res.status));
+        }
+      } finally {
+        prefDragging = false;
+      }
+    }, 250);
+  };
+}
+const prefResetBtn = document.getElementById('btn-pref-reset');
+if (prefResetBtn) {
+  prefResetBtn.onclick = async () => {
+    const res = await fetch('/_api/preferences/preference_bias', {
+      method: 'DELETE',
+      headers: { 'X-QRouter-CSRF': '1' },
+    });
+    if (res.ok) {
+      toast('已重置模型偏好为配置默认值');
+      refresh();
+    }
+  };
+}
+
+function paceBadgeClass(paceState) {
+  if (paceState === 'fast_burn' || paceState === 'throttled_or_exhausted') return 'err';
+  if (paceState === 'slow_burn') return 'info';
+  return 'ok';
+}
+
 async function refresh() {
   try {
     const res = await fetch('/_status');
     const data = await res.json();
     if (data.tiers && data.tiers.length > 0) availableTiers = data.tiers;
+    if (typeof data.preference_bias === 'number' && !prefDragging && prefSlider) {
+      prefSlider.value = String(data.preference_bias);
+      prefValEl.textContent = data.preference_bias.toFixed(1);
+    }
     document.getElementById('updated').textContent = `更新时间: ${data.now_utc} | 冷却中: ${(data.cooldowns || []).length}`;
     const poolsEl = document.getElementById('pools');
     poolsEl.replaceChildren();
@@ -431,6 +502,52 @@ async function refresh() {
         errDiv.style.color = 'var(--red)';
         errDiv.style.marginTop = '6px';
         card.append(errDiv);
+      }
+
+      const mrec = p.model_recommendation || (data.model_recommendations || {})[id];
+      if (mrec) {
+        const recBox = el('div', 'rec-box');
+        const recHead = el('div', 'rec-head');
+        recHead.append(
+          el('span', 'mono', `推荐模型: ${mrec.new_session_model || 'NONE'}`),
+          el('span', 'badge ' + paceBadgeClass(mrec.pace_state), mrec.pace_state || 'balanced')
+        );
+        recBox.append(recHead);
+        const bPhys = Number(mrec.b_physical || 1.0).toFixed(2);
+        const bScore = Number(mrec.b_score || 1.0).toFixed(2);
+        recBox.append(el('div', 'meta mono', `撞墙预测: ${mrec.wall_display || 'unknown'} · B=${bPhys}/${bScore} · 置信度: ${mrec.confidence || 'none'}`));
+        if (mrec.candidates && mrec.candidates.length > 0) {
+          const det = document.createElement('details');
+          det.style.marginTop = '6px';
+          const sum = el('summary', 'meta', `透明 Pareto 候选表 (${mrec.candidates.length})`);
+          sum.style.cursor = 'pointer';
+          det.append(sum);
+          const tbl = el('table', 'pareto-table');
+          const thead = document.createElement('thead');
+          const htr = document.createElement('tr');
+          for (const h of ['模型', '能力分', '成本', '有效成本', 'Pareto']) {
+            htr.append(el('th', '', h));
+          }
+          thead.append(htr);
+          tbl.append(thead);
+          const tbody = document.createElement('tbody');
+          for (const c of mrec.candidates) {
+            const tr = el('tr');
+            const pTxt = !c.route_eligible ? '不可路由' : (!c.context_eligible ? '超上下文' : (c.pareto_optimal ? '✓ Pareto' : `被支配(${(c.dominated_by || []).join(',')})`));
+            tr.append(
+              el('td', 'mono', c.model_id),
+              el('td', 'mono', Number(c.task_quality || 0).toFixed(1)),
+              el('td', 'mono', c.display_cost || '-'),
+              el('td', 'mono', Number(c.effective_cost || 0).toFixed(2)),
+              el('td', 'meta', pTxt)
+            );
+            tbody.append(tr);
+          }
+          tbl.append(tbody);
+          det.append(tbl);
+          recBox.append(det);
+        }
+        card.append(recBox);
       }
 
       const actions = el('div', 'card-actions');

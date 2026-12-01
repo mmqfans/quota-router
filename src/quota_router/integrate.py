@@ -41,6 +41,7 @@ def _record_manifest_and_backup(target: Path, harness: str, backup_dir: Path = B
                 "created_at": ts,
             },
             indent=2,
+            allow_nan=False,
         )
         + "\n",
         encoding="utf-8",

@@ -7,6 +7,7 @@ import hmac
 import http.client
 import http.server
 import json
+import math
 import os
 import socketserver
 import ssl
@@ -16,7 +17,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from quota_router import __version__
-from quota_router.config import PoolConfig, RouterConfig
+from quota_router.config import PoolConfig, RouterConfig, is_loopback_host
 from quota_router.config_writer import (
     apply_pool_delete,
     apply_pool_upsert,
@@ -26,7 +27,13 @@ from quota_router.config_writer import (
 from quota_router.credentials import mask_secret, redact_secrets, resolve_credential
 from quota_router.dashboard import DASHBOARD_HTML
 from quota_router.discovery import detect_endpoint, discover_local_configs
-from quota_router.models import CandidateScore, utc_now_iso
+from quota_router.models import (
+    CandidateScore,
+    assert_all_finite,
+    normalize_session_id,
+    reject_non_finite_constant,
+    utc_now_iso,
+)
 from quota_router.pacing import PacingRouter, derive_session_id
 from quota_router.probes import create_default_registry
 from quota_router.probes.base import ProbeScheduler
@@ -109,15 +116,17 @@ def feedback_ratelimit_headers(store: StateStore, pool_id: str, resp_headers: di
     if fh_util and "five_hour" in snap.windows:
         try:
             val = float(fh_util)
-            snap.windows["five_hour"].used_percent = min(100.0, max(0.0, val * 100.0 if val <= 1.0 else val))
-            updated = True
+            if math.isfinite(val):
+                snap.windows["five_hour"].used_percent = min(100.0, max(0.0, val * 100.0 if val <= 1.0 else val))
+                updated = True
         except ValueError:
             pass
     if wk_util and "weekly" in snap.windows:
         try:
             val = float(wk_util)
-            snap.windows["weekly"].used_percent = min(100.0, max(0.0, val * 100.0 if val <= 1.0 else val))
-            updated = True
+            if math.isfinite(val):
+                snap.windows["weekly"].used_percent = min(100.0, max(0.0, val * 100.0 if val <= 1.0 else val))
+                updated = True
         except ValueError:
             pass
     if updated:
@@ -186,7 +195,7 @@ def apply_error_normalization(
     status_code: int,
     body_bytes: bytes,
 ) -> tuple[int, bytes, bool]:
-    """Apply configured lightweight error normalization rules."""
+    """Apply configured lightweight error normalization rules (enforces allow_nan=False)."""
     if not config.error_normalizations or status_code < 400:
         return status_code, body_bytes, False
     text = body_bytes.decode("utf-8", errors="replace")
@@ -199,7 +208,7 @@ def apply_error_normalization(
                     "message": rule.rewrite_message,
                 }
             }
-            return status_code, json.dumps(normalized, ensure_ascii=False).encode("utf-8"), True
+            return status_code, json.dumps(normalized, ensure_ascii=False, allow_nan=False).encode("utf-8"), True
     return status_code, body_bytes, False
 
 
@@ -226,9 +235,11 @@ class QuotaProxyServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         now_u = datetime.now(timezone.utc)
         snaps = self.store.get_all_snapshots()
         pools_out: dict[str, Any] = {}
+        recs = self.router.recommend_all_pools(task="general", now_utc=now_u)
         for pool_id, pool in self.config.pools.items():
             snap = snaps.get(pool_id)
             secret, cred_src = resolve_credential(pool.credential)
+            rec = recs.get(pool_id)
             pools_out[pool_id] = {
                 "display_name": pool.display_name,
                 "probe": pool.probe,
@@ -243,6 +254,7 @@ class QuotaProxyServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
                 "models": pool.models,
                 "burn_rate_5h_pct_per_hour": round(self.store.get_burn_rate(pool_id, "five_hour"), 3),
                 "snapshot": snap.to_dict() if snap else None,
+                "model_recommendation": rec.to_dict() if rec else None,
             }
 
         tier_recs: dict[str, Any] = {}
@@ -260,7 +272,9 @@ class QuotaProxyServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             "version": __version__,
             "started_at": self.started_at,
             "now_utc": now_u.isoformat(timespec="seconds"),
+            "preference_bias": round(self.router.get_effective_preference_bias(), 4),
             "pools": pools_out,
+            "model_recommendations": {k: v.to_dict() for k, v in recs.items()},
             "tiers": list(self.config.tiers.keys()),
             "tier_recommendations": tier_recs,
             "cooldowns": self.store.list_active_cooldowns(),
@@ -299,6 +313,18 @@ class QuotaProxyHandler(http.server.BaseHTTPRequestHandler):
     def srv(self) -> QuotaProxyServer:
         return self.server  # type: ignore[return-value]
 
+    def _allowed_exact_origins(self) -> set[str]:
+        """Exact scheme+host+port allowlist (for loopback, allows only exact-port loopback aliases)."""
+        host = self.srv.config.server.host.strip()
+        port = int(self.srv.config.server.port)
+        formatted_host = f"[{host}]" if (":" in host and not host.startswith("[")) else host
+        origins = {f"http://{formatted_host}:{port}"}
+        if is_loopback_host(host):
+            origins.add(f"http://localhost:{port}")
+            origins.add("http://" + "127.0.0.1" + f":{port}")
+            origins.add("http://" + "[::1]" + f":{port}")
+        return origins
+
     def _check_auth(self) -> bool:
         token_env = self.srv.config.server.auth_token_env
         if not token_env:
@@ -320,7 +346,7 @@ class QuotaProxyHandler(http.server.BaseHTTPRequestHandler):
         return False
 
     def _check_same_origin(self) -> bool:
-        """CSRF guard for mutating /_api/* console endpoints: reject cross-origin browser requests."""
+        """CSRF guard for legacy /_api/* console endpoints: reject cross-origin browser requests."""
         origin = (self.headers.get("Origin") or "").strip()
         if not origin:
             return True
@@ -331,7 +357,31 @@ class QuotaProxyHandler(http.server.BaseHTTPRequestHandler):
         self._send_json(403, {"error": {"type": "forbidden", "message": "Cross-origin request rejected"}})
         return False
 
+    def _check_strict_csrf(self, *, require_json: bool = True) -> bool:
+        """Hardened CSRF guard for new write endpoints: exact-port Origin + JSON Content-Type + X-QRouter-CSRF: 1."""
+        origin = (self.headers.get("Origin") or "").strip()
+        sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip()
+        if origin:
+            if origin.rstrip("/") not in self._allowed_exact_origins():
+                self._send_json(403, {"error": {"type": "forbidden", "message": "Origin not in exact-port allowlist"}})
+                return False
+        elif sec_fetch_site:
+            self._send_json(403, {"error": {"type": "forbidden", "message": "Missing Origin on browser fetch"}})
+            return False
+
+        if (self.headers.get("X-QRouter-CSRF") or "").strip() != "1":
+            self._send_json(403, {"error": {"type": "forbidden", "message": "Missing or invalid X-QRouter-CSRF header"}})
+            return False
+
+        if require_json:
+            ct = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ct != "application/json":
+                self._send_json(415, {"error": {"type": "invalid_request_error", "message": "Content-Type must be application/json"}})
+                return False
+        return True
+
     def _read_json_body(self) -> dict[str, Any] | None:
+        """Read and strictly validate JSON object body (universal RFC 8259 finite check across /_api/* and /v1/*)."""
         if self.headers.get("Transfer-Encoding") and self.headers.get("Content-Length"):
             self._send_json(
                 400,
@@ -355,16 +405,26 @@ class QuotaProxyHandler(http.server.BaseHTTPRequestHandler):
             return None
         raw_body = self.rfile.read(raw_len)
         try:
-            body_obj = json.loads(raw_body.decode("utf-8"))
+            body_obj = json.loads(raw_body.decode("utf-8"), parse_constant=reject_non_finite_constant)
             if not isinstance(body_obj, dict):
                 raise ValueError("JSON root must be an object")
+            assert_all_finite(body_obj)
             return body_obj
         except Exception as exc:
             self._send_json(400, {"error": {"type": "invalid_request_error", "message": f"Invalid JSON: {exc}"}})
             return None
 
     def _send_json(self, status: int, payload: dict[str, Any], extra_headers: dict[str, str] | None = None) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        try:
+            body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except ValueError:
+            status = 500
+            body = json.dumps(
+                {"error": {"type": "internal_error", "message": "Non-finite numeric value in response"}},
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+            extra_headers = None
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -375,7 +435,8 @@ class QuotaProxyHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self) -> None:
-        path = urllib.parse.urlsplit(self.path).path
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
         if path == "/readyz":
             cors_headers = {"Access-Control-Allow-Origin": "*"}
             if self.srv.draining:
@@ -421,8 +482,14 @@ class QuotaProxyHandler(http.server.BaseHTTPRequestHandler):
                     "config_path": self.srv.config.config_path,
                     "tiers": list(self.srv.config.tiers.keys()),
                     "pools": list(self.srv.config.pools.keys()),
+                    "preference_bias": round(self.srv.router.get_effective_preference_bias(), 4),
                 },
             )
+            return
+        if path == "/_api/recommend":
+            if not self._check_auth():
+                return
+            self._handle_recommend_get(parsed.query)
             return
         if path in ("/v1/models", "/models"):
             if not self._check_auth():
@@ -431,10 +498,89 @@ class QuotaProxyHandler(http.server.BaseHTTPRequestHandler):
             return
         self._send_json(404, {"error": {"type": "not_found", "message": f"Unknown path: {path}"}})
 
+    def _handle_recommend_get(self, raw_query: str) -> None:
+        qs = urllib.parse.parse_qs(raw_query, keep_blank_values=False)
+
+        def _first(k: str) -> str | None:
+            vals = qs.get(k)
+            return vals[0] if vals else None
+
+        pool_id = _first("pool")
+        task = _first("task") or "general"
+        tier = _first("tier")
+        ctx_raw = _first("context_tokens")
+        context_tokens = 0
+        if ctx_raw is not None:
+            try:
+                context_tokens = int(ctx_raw)
+                if context_tokens < 0 or context_tokens > 10_000_000:
+                    raise ValueError("out of bounds")
+            except ValueError:
+                self._send_json(400, {"error": {"type": "invalid_request_error", "message": "context_tokens must be int in [0, 10000000]"}})
+                return
+
+        current_model = _first("current_model")
+        if current_model is not None and len(current_model) > 256:
+            self._send_json(400, {"error": {"type": "invalid_request_error", "message": "current_model exceeds 256 chars"}})
+            return
+
+        session_raw = _first("session_id")
+        try:
+            norm_sid = normalize_session_id(session_raw, strict=True) if session_raw is not None else None
+        except ValueError as exc:
+            self._send_json(400, {"error": {"type": "invalid_request_error", "message": str(exc)}})
+            return
+
+        if pool_id:
+            if pool_id not in self.srv.config.pools:
+                self._send_json(404, {"error": {"type": "not_found", "message": f"Unknown pool: {pool_id}"}})
+                return
+            pool = self.srv.config.pools[pool_id]
+            if current_model is not None and not pool.supports_model(current_model):
+                self._send_json(
+                    400,
+                    {"error": {"type": "invalid_request_error", "message": f"Model '{current_model}' is not configured in pool '{pool_id}'"}},
+                )
+                return
+            rec = self.srv.router.recommend_pool_models(
+                pool_id,
+                task=task,
+                tier=tier,
+                context_tokens=context_tokens,
+                current_model=current_model,
+                session_id=norm_sid,
+            )
+            self._send_json(200, rec.to_dict())
+            return
+
+        recs = self.srv.router.recommend_all_pools(task=task, context_tokens=context_tokens)
+        self._send_json(
+            200,
+            {
+                "preference_bias": round(self.srv.router.get_effective_preference_bias(), 4),
+                "recommendations": {k: v.to_dict() for k, v in recs.items()},
+            },
+        )
+
     def do_DELETE(self) -> None:
-        if not self._check_auth() or not self._check_same_origin():
+        if not self._check_auth():
             return
         path = urllib.parse.urlsplit(self.path).path
+        if path == "/_api/preferences/preference_bias":
+            if not self._check_strict_csrf(require_json=False):
+                return
+            existed = self.srv.store.delete_runtime_preference("preference_bias")
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "reset": existed,
+                    "preference_bias": round(self.srv.router.get_effective_preference_bias(), 4),
+                },
+            )
+            return
+        if not self._check_same_origin():
+            return
         if path.startswith("/_api/pools/"):
             pool_id = urllib.parse.unquote(path[len("/_api/pools/") :]).strip("/")
             if not apply_pool_delete(self.srv.config, pool_id):
@@ -448,6 +594,63 @@ class QuotaProxyHandler(http.server.BaseHTTPRequestHandler):
     def _handle_console_post(self, path: str) -> bool:
         if not path.startswith("/_api/"):
             return False
+
+        # New hardened endpoints with exact-port Origin + JSON Content-Type + X-QRouter-CSRF: 1
+        if path == "/_api/preferences":
+            if not self._check_strict_csrf(require_json=True):
+                return True
+            body_obj = self._read_json_body()
+            if body_obj is None:
+                return True
+            if "preference_bias" not in body_obj:
+                self._send_json(400, {"error": {"type": "invalid_request_error", "message": "Missing preference_bias"}})
+                return True
+            val = body_obj["preference_bias"]
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                self._send_json(400, {"error": {"type": "invalid_request_error", "message": "preference_bias must be a finite number"}})
+                return True
+            fval = float(val)
+            if fval < -1.0 or fval > 1.0:
+                self._send_json(400, {"error": {"type": "invalid_request_error", "message": "preference_bias must be in [-1.0, 1.0]"}})
+                return True
+            rev = self.srv.store.set_runtime_preference("preference_bias", fval)
+            self._send_json(200, {"ok": True, "preference_bias": round(fval, 4), "revision": rev})
+            return True
+
+        if path == "/_api/sessions/ack-switch":
+            if not self._check_strict_csrf(require_json=True):
+                return True
+            body_obj = self._read_json_body()
+            if body_obj is None:
+                return True
+            pool_id = str(body_obj.get("pool_id") or "").strip()
+            model = str(body_obj.get("model") or "").strip()
+            raw_sid = body_obj.get("session_id")
+            if pool_id not in self.srv.config.pools:
+                self._send_json(404, {"error": {"type": "not_found", "message": f"Unknown pool_id: {pool_id}"}})
+                return True
+            if not model or len(model) > 256 or not self.srv.config.pools[pool_id].supports_model(model):
+                self._send_json(400, {"error": {"type": "invalid_request_error", "message": f"Invalid model '{model}' for pool '{pool_id}'"}})
+                return True
+            try:
+                norm_sid = normalize_session_id(raw_sid, strict=True)
+            except ValueError as exc:
+                self._send_json(400, {"error": {"type": "invalid_request_error", "message": str(exc)}})
+                return True
+            if not norm_sid:
+                self._send_json(400, {"error": {"type": "invalid_request_error", "message": "Non-empty session_id is required"}})
+                return True
+            canon = self.srv.config.pools[pool_id].resolve_canonical_model(model)
+            rec = self.srv.store.record_session_switch(
+                norm_sid,
+                pool_id,
+                canon,
+                explicit_ack=True,
+                session_ttl_seconds=self.srv.config.pacing.session_ttl_seconds,
+            )
+            self._send_json(200, {"ok": True, "state": rec})
+            return True
+
         if not self._check_same_origin():
             return True
 
@@ -518,15 +721,19 @@ class QuotaProxyHandler(http.server.BaseHTTPRequestHandler):
             body_obj = self._read_json_body()
             if body_obj is None:
                 return True
-            state = calibrate_manual_pool(
-                self.srv.store,
-                pool_id,
-                five_hour_pct=body_obj.get("five_hour_pct"),
-                weekly_pct=body_obj.get("weekly_pct"),
-                monthly_pct=body_obj.get("monthly_pct"),
-                throttled_minutes=body_obj.get("throttled_minutes"),
-                reset=bool(body_obj.get("reset", False)),
-            )
+            try:
+                state = calibrate_manual_pool(
+                    self.srv.store,
+                    pool_id,
+                    five_hour_pct=body_obj.get("five_hour_pct"),
+                    weekly_pct=body_obj.get("weekly_pct"),
+                    monthly_pct=body_obj.get("monthly_pct"),
+                    throttled_minutes=body_obj.get("throttled_minutes"),
+                    reset=bool(body_obj.get("reset", False)),
+                )
+            except ValueError as exc:
+                self._send_json(400, {"error": {"type": "invalid_request_error", "message": str(exc)}})
+                return True
             snap = self.srv.scheduler.refresh_pool(pool) if pool.probe == "manual" else self.srv.store.get_snapshot(pool_id)
             self._send_json(200, {"ok": True, "pool_id": pool_id, "state": state, "snapshot": snap.to_dict() if snap else None})
             return True
@@ -665,7 +872,7 @@ class QuotaProxyHandler(http.server.BaseHTTPRequestHandler):
 
         outbound_body = dict(body_obj)
         outbound_body["model"] = cand.upstream_model
-        payload_bytes = json.dumps(outbound_body, ensure_ascii=False).encode("utf-8")
+        payload_bytes = json.dumps(outbound_body, ensure_ascii=False, allow_nan=False).encode("utf-8")
 
         url = build_upstream_url(pool.base_url, upstream_suffix)
         parsed = urllib.parse.urlsplit(url)
@@ -787,6 +994,14 @@ class QuotaProxyHandler(http.server.BaseHTTPRequestHandler):
                     failover_count=failover_count,
                     session_id=session_id,
                 )
+                if session_id:
+                    self.srv.store.record_session_switch(
+                        session_id,
+                        pool.pool_id,
+                        cand.model,
+                        explicit_ack=False,
+                        session_ttl_seconds=self.srv.config.pacing.session_ttl_seconds,
+                    )
                 return True, True, resp.status, b"", content_type, resp_headers, None
 
             full_body = resp.read()
@@ -805,6 +1020,14 @@ class QuotaProxyHandler(http.server.BaseHTTPRequestHandler):
                 failover_count=failover_count,
                 session_id=session_id,
             )
+            if session_id:
+                self.srv.store.record_session_switch(
+                    session_id,
+                    pool.pool_id,
+                    cand.model,
+                    explicit_ack=False,
+                    session_ttl_seconds=self.srv.config.pacing.session_ttl_seconds,
+                )
             self._write_raw_response(
                 resp.status,
                 full_body,
@@ -829,7 +1052,12 @@ class QuotaProxyHandler(http.server.BaseHTTPRequestHandler):
                 session_id=session_id,
                 error=err_txt,
             )
-            return False, False, 502, json.dumps({"error": {"type": "upstream_connection_error", "message": err_txt}}).encode("utf-8"), "application/json", {}, err_txt
+            err_bytes = json.dumps(
+                {"error": {"type": "upstream_connection_error", "message": err_txt}},
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+            return False, False, 502, err_bytes, "application/json", {}, err_txt
         finally:
             if conn is not None:
                 try:

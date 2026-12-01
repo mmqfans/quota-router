@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import math
 import os
 import tomllib
 import urllib.parse
@@ -15,6 +16,10 @@ from quota_router.credentials import CredentialRef
 
 DEFAULT_CONFIG_PATH = Path("~/.config/quota-router/config.toml").expanduser()
 DEFAULT_DATA_DIR = Path("~/.local/share/quota-router").expanduser()
+
+
+def _is_finite_num(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
 
 
 def is_loopback_host(host: str) -> bool:
@@ -75,6 +80,18 @@ class PacingConfig:
     default_monthly_cutoff_pct: float = 90.0
     session_ttl_seconds: int = 7200
     default_cooldown_seconds: int = 90
+    # Recommendation engine parameters (v9)
+    preference_bias: float = 0.0
+    context_safety_margin: float = 1.3
+    reserved_output_tokens: int = 4096
+    protocol_overhead_tokens: int = 2048
+    stale_snapshot_seconds: float = 900.0
+    switch_horizon_turns: int = 4
+    switch_delta_input_tokens: int = 3000
+    switch_delta_output_tokens: int = 1000
+    cache_switch_min_gain: float = 0.15
+    cache_switch_min_abs_gain: float = 0.005
+    min_switch_dwell_seconds: float = 300.0
 
 
 @dataclass
@@ -97,11 +114,22 @@ class PoolConfig:
     monthly_cutoff_pct: float | None = None
     peak_pricing: PeakPricingConfig | None = None
     dispatch_hint: str = ""
+    billing_mode: str = "auto"  # "auto" | "credits" | "usd"
+    model_costs: dict[str, float] = field(default_factory=dict)
+    model_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
     options: dict[str, Any] = field(default_factory=dict)
 
     def resolve_upstream_model(self, canonical_or_slug: str) -> str:
         if canonical_or_slug in self.models:
             return self.models[canonical_or_slug]
+        return canonical_or_slug
+
+    def resolve_canonical_model(self, canonical_or_slug: str) -> str:
+        if canonical_or_slug in self.models:
+            return canonical_or_slug
+        for canonical, slug in self.models.items():
+            if slug == canonical_or_slug:
+                return canonical
         return canonical_or_slug
 
     def supports_model(self, canonical_or_slug: str) -> bool:
@@ -139,6 +167,17 @@ class RouterConfig:
     def validate(self) -> list[str]:
         """Return a list of configuration errors (empty if valid)."""
         errors: list[str] = []
+
+        def _check_cutoff(label: str, val: float | None) -> None:
+            if val is None:
+                return
+            if not _is_finite_num(val) or float(val) <= 0.0 or float(val) > 100.0:
+                errors.append(f"{label} must be finite and in (0.0, 100.0], got {val!r}.")
+
+        def _check_range(label: str, val: Any, lo: float, hi: float) -> None:
+            if not _is_finite_num(val) or float(val) < lo or float(val) > hi:
+                errors.append(f"{label} must be finite and in [{lo}, {hi}], got {val!r}.")
+
         if not is_loopback_host(self.server.host):
             token_val = os.environ.get(self.server.auth_token_env, "").strip() if self.server.auth_token_env else ""
             if not token_val and not self.server.allow_no_auth:
@@ -146,16 +185,47 @@ class RouterConfig:
                     f"Non-loopback host '{self.server.host}' requires non-empty server.auth_token_env "
                     "(or server.allow_no_auth = true)."
                 )
+
+        p = self.pacing
+        _check_cutoff("pacing.default_5h_cutoff_pct", p.default_5h_cutoff_pct)
+        _check_cutoff("pacing.default_weekly_cutoff_pct", p.default_weekly_cutoff_pct)
+        _check_cutoff("pacing.default_monthly_cutoff_pct", p.default_monthly_cutoff_pct)
+        _check_range("pacing.preference_bias", p.preference_bias, -1.0, 1.0)
+        _check_range("pacing.context_safety_margin", p.context_safety_margin, 1.0, 3.0)
+        _check_range("pacing.reserved_output_tokens", p.reserved_output_tokens, 0, 1_000_000)
+        _check_range("pacing.protocol_overhead_tokens", p.protocol_overhead_tokens, 0, 1_000_000)
+        _check_range("pacing.stale_snapshot_seconds", p.stale_snapshot_seconds, 30.0, 86400.0)
+        _check_range("pacing.switch_horizon_turns", p.switch_horizon_turns, 1, 50)
+        _check_range("pacing.switch_delta_input_tokens", p.switch_delta_input_tokens, 0, 1_000_000)
+        _check_range("pacing.switch_delta_output_tokens", p.switch_delta_output_tokens, 0, 1_000_000)
+        _check_range("pacing.cache_switch_min_gain", p.cache_switch_min_gain, 0.0, 1.0)
+        _check_range("pacing.cache_switch_min_abs_gain", p.cache_switch_min_abs_gain, 0.0, 100.0)
+        _check_range("pacing.min_switch_dwell_seconds", p.min_switch_dwell_seconds, 0.0, max(0.0, float(p.session_ttl_seconds)))
+
         for tier_name, tier in self.tiers.items():
             for cand in tier.candidates:
                 if cand.pool not in self.pools:
                     errors.append(f"Tier '{tier_name}' references unknown pool '{cand.pool}'.")
+                _check_cutoff(f"tiers.{tier_name}.{cand.pool}/{cand.model}.max_5h_pct", cand.max_5h_pct)
+                _check_cutoff(f"tiers.{tier_name}.{cand.pool}/{cand.model}.max_weekly_pct", cand.max_weekly_pct)
+                _check_cutoff(f"tiers.{tier_name}.{cand.pool}/{cand.model}.max_monthly_pct", cand.max_monthly_pct)
+
         for pool_id, pool in self.pools.items():
             if not pool.control_plane_only:
                 if not pool.base_url:
                     errors.append(f"Pool '{pool_id}' requires base_url unless control_plane_only = true.")
                 elif not is_valid_http_url(pool.base_url):
                     errors.append(f"Pool '{pool_id}' has invalid base_url '{pool.base_url}' (must be http/https).")
+            _check_cutoff(f"pools.{pool_id}.five_hour_cutoff_pct", pool.five_hour_cutoff_pct)
+            _check_cutoff(f"pools.{pool_id}.weekly_cutoff_pct", pool.weekly_cutoff_pct)
+            _check_cutoff(f"pools.{pool_id}.monthly_cutoff_pct", pool.monthly_cutoff_pct)
+            if pool.billing_mode not in ("auto", "credits", "usd"):
+                errors.append(f"Pool '{pool_id}' has invalid billing_mode '{pool.billing_mode}'.")
+            if pool.peak_pricing is not None:
+                _check_range(f"pools.{pool_id}.peak_pricing.multiplier", pool.peak_pricing.multiplier, 1.0, 20.0)
+            for mid, cost_v in pool.model_costs.items():
+                _check_range(f"pools.{pool_id}.model_costs.{mid}", cost_v, 0.0, 1e12)
+
         return errors
 
 
@@ -215,6 +285,17 @@ def _build_config(raw: dict[str, Any], config_path: str | None = None) -> Router
         default_monthly_cutoff_pct=float(pac_raw.get("default_monthly_cutoff_pct", 90.0)),
         session_ttl_seconds=int(pac_raw.get("session_ttl_seconds", 7200)),
         default_cooldown_seconds=int(pac_raw.get("default_cooldown_seconds", 90)),
+        preference_bias=float(pac_raw.get("preference_bias", 0.0)),
+        context_safety_margin=float(pac_raw.get("context_safety_margin", 1.3)),
+        reserved_output_tokens=int(pac_raw.get("reserved_output_tokens", 4096)),
+        protocol_overhead_tokens=int(pac_raw.get("protocol_overhead_tokens", 2048)),
+        stale_snapshot_seconds=float(pac_raw.get("stale_snapshot_seconds", 900.0)),
+        switch_horizon_turns=int(pac_raw.get("switch_horizon_turns", 4)),
+        switch_delta_input_tokens=int(pac_raw.get("switch_delta_input_tokens", 3000)),
+        switch_delta_output_tokens=int(pac_raw.get("switch_delta_output_tokens", 1000)),
+        cache_switch_min_gain=float(pac_raw.get("cache_switch_min_gain", 0.15)),
+        cache_switch_min_abs_gain=float(pac_raw.get("cache_switch_min_abs_gain", 0.005)),
+        min_switch_dwell_seconds=float(pac_raw.get("min_switch_dwell_seconds", 300.0)),
     )
 
     pools: dict[str, PoolConfig] = {}
@@ -255,8 +336,23 @@ def _build_config(raw: dict[str, Any], config_path: str | None = None) -> Router
             "monthly_cutoff_pct",
             "peak_pricing",
             "dispatch_hint",
+            "billing_mode",
+            "model_costs",
+            "model_overrides",
         }
         options = {k: v for k, v in p_raw.items() if k not in known_keys}
+        model_costs_raw = p_raw.get("model_costs") or {}
+        model_costs = {
+            str(k): float(v)
+            for k, v in model_costs_raw.items()
+            if isinstance(v, (int, float)) and not isinstance(v, bool)
+        }
+        model_overrides_raw = p_raw.get("model_overrides") or {}
+        model_overrides = {
+            str(k): dict(v)
+            for k, v in model_overrides_raw.items()
+            if isinstance(v, dict)
+        }
         pools[pool_id] = PoolConfig(
             pool_id=pool_id,
             display_name=str(p_raw.get("display_name", pool_id)),
@@ -282,6 +378,9 @@ def _build_config(raw: dict[str, Any], config_path: str | None = None) -> Router
             ),
             peak_pricing=peak,
             dispatch_hint=str(p_raw.get("dispatch_hint", "")),
+            billing_mode=str(p_raw.get("billing_mode", "auto")).strip().lower(),
+            model_costs=model_costs,
+            model_overrides=model_overrides,
             options=options,
         )
 

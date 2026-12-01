@@ -88,23 +88,24 @@ class TestAuditPacingAndProbes(unittest.TestCase):
 
     def test_stale_fallback_snapshot_and_subsecond_dt_do_not_pollute_ewma(self) -> None:
         t0 = 1_700_000_000.0
+        reset_iso = datetime.fromtimestamp(t0 + 18000, tz=timezone.utc).isoformat()
         self.store.save_snapshot(
-            QuotaSnapshot("pa", True, "api", windows={"five_hour": WindowQuota("five_hour", 20.0)}),
+            QuotaSnapshot("pa", True, "api", windows={"five_hour": WindowQuota("five_hour", 20.0, resets_at=reset_iso)}),
             ewma_alpha=0.5,
             now_ts=t0,
         )
-        # 10 min later: 30% -> inst rate = 60%/h -> ewma = 30%/h
+        # 10 min later: 30% -> inst rate = 60%/h -> first-sample direct seeding = 60%/h
         self.store.save_snapshot(
-            QuotaSnapshot("pa", True, "api", windows={"five_hour": WindowQuota("five_hour", 30.0)}),
+            QuotaSnapshot("pa", True, "api", windows={"five_hour": WindowQuota("five_hour", 30.0, resets_at=reset_iso)}),
             ewma_alpha=0.5,
             now_ts=t0 + 600,
         )
         rate1 = self.store.get_burn_rate("pa", "five_hour")
-        self.assertAlmostEqual(rate1, 30.0, places=2)
+        self.assertAlmostEqual(rate1, 60.0, places=2)
 
-        # Sub-second jitter (0.5s later) must be ignored
+        # Sub-second jitter (0.5s later, < 30s unified threshold) must be ignored
         self.store.save_snapshot(
-            QuotaSnapshot("pa", True, "api", windows={"five_hour": WindowQuota("five_hour", 31.0)}),
+            QuotaSnapshot("pa", True, "api", windows={"five_hour": WindowQuota("five_hour", 31.0, resets_at=reset_iso)}),
             ewma_alpha=0.5,
             now_ts=t0 + 600.5,
         )
@@ -112,7 +113,7 @@ class TestAuditPacingAndProbes(unittest.TestCase):
 
         # Stale fallback 1 hour later must NOT decay burn rate to 0
         self.store.save_snapshot(
-            QuotaSnapshot("pa", True, "fallback", windows={"five_hour": WindowQuota("five_hour", 30.0, stale=True)}),
+            QuotaSnapshot("pa", True, "fallback", windows={"five_hour": WindowQuota("five_hour", 30.0, resets_at=reset_iso, stale=True)}),
             ewma_alpha=0.5,
             now_ts=t0 + 4200,
         )

@@ -9,6 +9,7 @@ from typing import Any, TextIO
 from quota_router import __version__
 from quota_router.config import RouterConfig
 from quota_router.daemon import check_readyz
+from quota_router.models import assert_all_finite, normalize_session_id, reject_non_finite_constant
 from quota_router.pacing import PacingRouter
 from quota_router.probes import create_default_registry
 from quota_router.probes.base import ProbeScheduler
@@ -20,7 +21,7 @@ MCP_PROTOCOL_VERSION = "2024-11-05"
 TOOLS_SPEC: list[dict[str, Any]] = [
     {
         "name": "get_quota_status",
-        "description": "Fetch live quota status, 5h/weekly/monthly utilization, EWMA burn rates, active cooldowns, and alerts across all configured subscription and API pools.",
+        "description": "Fetch live quota status, 5h/weekly/monthly utilization, EWMA burn rates, per-pool model recommendations, active cooldowns, and console URL.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -42,6 +43,34 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                 "protocol": {"type": "string", "description": "Protocol filter ('chat_completions', 'responses', 'messages')."},
                 "include_control_plane": {"type": "boolean", "description": "Include closed OAuth/App pools (default: true)."},
                 "session_id": {"type": "string", "description": "Optional session identifier for sticky pinning."},
+            },
+        },
+    },
+    {
+        "name": "recommend_pool_models",
+        "description": "Advisory per-pool model recommendation based on burn rate, normalized intra-pool cost, Pareto frontier, and long-context Prompt Cache safety.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pool_id": {"type": "string", "description": "Optional specific pool ID (omit for all enabled pools)."},
+                "task": {"type": "string", "description": "Task profile: 'long', 'fast', 'boss', or 'general'."},
+                "tier": {"type": "string", "description": "Optional tier name for per-candidate cutoff evaluation."},
+                "context_tokens": {"type": "integer", "description": "Current session context tokens (0..10000000)."},
+                "current_model": {"type": "string", "description": "Optional current model in an active session."},
+                "session_id": {"type": "string", "description": "Optional session ID for switch-dwell tracking."},
+            },
+        },
+    },
+    {
+        "name": "ack_model_switch",
+        "description": "Record a confirmed model switch for a session so active-session dwell hysteresis tracks the real switch timestamp.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["pool_id", "session_id", "model"],
+            "properties": {
+                "pool_id": {"type": "string"},
+                "session_id": {"type": "string"},
+                "model": {"type": "string"},
             },
         },
     },
@@ -87,7 +116,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
 
 
 class MCPServer:
-    """Handles MCP JSON-RPC 2.0 requests over stdio."""
+    """Handles MCP JSON-RPC 2.0 requests over stdio (strict RFC 8259 finite serialization)."""
 
     def __init__(self, config: RouterConfig, store: StateStore) -> None:
         self.config = config
@@ -102,8 +131,15 @@ class MCPServer:
                 "id": None,
                 "error": {"code": -32600, "message": "Invalid Request: expected JSON object"},
             }
+        try:
+            assert_all_finite(req)
+        except ValueError as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req.get("id") if "id" in req else None,
+                "error": {"code": -32602, "message": f"Invalid params: {exc}"},
+            }
 
-        # Strict JSON-RPC 2.0 notification check: notifications omit "id" (id=0 IS a valid request id)
         if "id" not in req:
             return None
 
@@ -128,21 +164,22 @@ class MCPServer:
             if not isinstance(params, dict):
                 return self._ok(
                     req_id,
-                    {"content": [{"type": "text", "text": json.dumps({"error": "Invalid params"})}], "isError": True},
+                    {"content": [{"type": "text", "text": json.dumps({"error": "Invalid params"}, allow_nan=False)}], "isError": True},
                 )
             name = str(params.get("name") or "")
             args = params.get("arguments") or {}
             if not isinstance(args, dict):
                 return self._ok(
                     req_id,
-                    {"content": [{"type": "text", "text": json.dumps({"error": "arguments must be an object"})}], "isError": True},
+                    {"content": [{"type": "text", "text": json.dumps({"error": "arguments must be an object"}, allow_nan=False)}], "isError": True},
                 )
             try:
                 result_obj = self._call_tool(name, args)
+                rendered = json.dumps(result_obj, indent=2, ensure_ascii=False, allow_nan=False)
                 return self._ok(
                     req_id,
                     {
-                        "content": [{"type": "text", "text": json.dumps(result_obj, indent=2, ensure_ascii=False)}],
+                        "content": [{"type": "text", "text": rendered}],
                         "isError": False,
                     },
                 )
@@ -150,7 +187,7 @@ class MCPServer:
                 return self._ok(
                     req_id,
                     {
-                        "content": [{"type": "text", "text": json.dumps({"error": str(exc)}, ensure_ascii=False)}],
+                        "content": [{"type": "text", "text": json.dumps({"error": str(exc)}, ensure_ascii=False, allow_nan=False)}],
                         "isError": True,
                     },
                 )
@@ -166,9 +203,11 @@ class MCPServer:
             if args.get("refresh"):
                 self.scheduler.refresh_all()
             snaps = self.store.get_all_snapshots()
+            recs = self.router.recommend_all_pools(task="general")
             pools_out = {}
             for pool_id, pool in self.config.pools.items():
                 snap = snaps.get(pool_id)
+                rec = recs.get(pool_id)
                 pools_out[pool_id] = {
                     "display_name": pool.display_name,
                     "probe": pool.probe,
@@ -176,10 +215,12 @@ class MCPServer:
                     "protocols": pool.protocols,
                     "burn_rate_5h_pct_per_hour": round(self.store.get_burn_rate(pool_id, "five_hour"), 3),
                     "snapshot": snap.to_dict() if snap else None,
+                    "model_recommendation": rec.to_dict() if rec else None,
                 }
             host_display = "localhost" if self.config.server.host in ("127.0.0.1", "0.0.0.0", "::1") else self.config.server.host
             return {
                 "console_url": f"http://{host_display}:{self.config.server.port}/_dashboard",
+                "preference_bias": round(self.router.get_effective_preference_bias(), 4),
                 "pools": pools_out,
                 "cooldowns": self.store.list_active_cooldowns(),
             }
@@ -189,7 +230,7 @@ class MCPServer:
             model = str(args.get("model") or (f"auto:{tier}" if tier else "auto"))
             protocol = str(args.get("protocol") or "chat_completions")
             include_cp = bool(args.get("include_control_plane", True))
-            session_id = args.get("session_id")
+            session_id = normalize_session_id(args.get("session_id"), strict=True) if args.get("session_id") is not None else None
             dec = self.router.route(
                 model,
                 protocol=protocol,
@@ -198,6 +239,58 @@ class MCPServer:
                 include_control_plane=include_cp,
             )
             return dec.to_dict()
+
+        if name == "recommend_pool_models":
+            pool_id = args.get("pool_id")
+            task = str(args.get("task") or "general")
+            tier = args.get("tier")
+            ctx_raw = args.get("context_tokens", 0)
+            if isinstance(ctx_raw, bool) or not isinstance(ctx_raw, int) or ctx_raw < 0 or ctx_raw > 10_000_000:
+                raise ValueError("context_tokens must be an integer in [0, 10000000]")
+            current_model = args.get("current_model")
+            if current_model is not None:
+                if not isinstance(current_model, str) or len(current_model) > 256:
+                    raise ValueError("current_model must be a string <= 256 chars")
+            raw_sid = args.get("session_id")
+            norm_sid = normalize_session_id(raw_sid, strict=True) if raw_sid is not None else None
+            if pool_id:
+                if not isinstance(pool_id, str) or pool_id not in self.config.pools:
+                    raise ValueError(f"Unknown pool_id: {pool_id}")
+                if current_model is not None and not self.config.pools[pool_id].supports_model(current_model):
+                    raise ValueError(f"Model '{current_model}' not configured in pool '{pool_id}'")
+                return self.router.recommend_pool_models(
+                    pool_id,
+                    task=task,
+                    tier=tier,
+                    context_tokens=ctx_raw,
+                    current_model=current_model,
+                    session_id=norm_sid,
+                ).to_dict()
+            recs = self.router.recommend_all_pools(task=task, context_tokens=ctx_raw)
+            return {
+                "preference_bias": round(self.router.get_effective_preference_bias(), 4),
+                "recommendations": {k: v.to_dict() for k, v in recs.items()},
+            }
+
+        if name == "ack_model_switch":
+            pool_id = args.get("pool_id")
+            model = args.get("model")
+            raw_sid = args.get("session_id")
+            if not isinstance(pool_id, str) or pool_id not in self.config.pools:
+                raise ValueError(f"Unknown pool_id: {pool_id}")
+            if not isinstance(model, str) or not model or len(model) > 256 or not self.config.pools[pool_id].supports_model(model):
+                raise ValueError(f"Invalid model '{model}' for pool '{pool_id}'")
+            norm_sid = normalize_session_id(raw_sid, strict=True)
+            if not norm_sid:
+                raise ValueError("Non-empty session_id is required")
+            canon = self.config.pools[pool_id].resolve_canonical_model(model)
+            return self.store.record_session_switch(
+                norm_sid,
+                pool_id,
+                canon,
+                explicit_ack=True,
+                session_ttl_seconds=self.config.pacing.session_ttl_seconds,
+            )
 
         if name == "report_pool_event":
             pool_id = args.get("pool_id")
@@ -262,17 +355,29 @@ class MCPServer:
             if not line:
                 continue
             try:
-                req = json.loads(line)
-            except json.JSONDecodeError:
+                req = json.loads(line, parse_constant=reject_non_finite_constant)
+            except (json.JSONDecodeError, ValueError):
                 err_resp = {
                     "jsonrpc": "2.0",
                     "id": None,
                     "error": {"code": -32700, "message": "Parse error"},
                 }
-                stdout.write(json.dumps(err_resp, ensure_ascii=False) + "\n")
+                stdout.write(json.dumps(err_resp, ensure_ascii=False, allow_nan=False) + "\n")
                 stdout.flush()
                 continue
             resp = self.handle_request(req)
             if resp is not None:
-                stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+                try:
+                    out = json.dumps(resp, ensure_ascii=False, allow_nan=False)
+                except ValueError:
+                    out = json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": resp.get("id"),
+                            "error": {"code": -32603, "message": "Internal error: non-finite value"},
+                        },
+                        ensure_ascii=False,
+                        allow_nan=False,
+                    )
+                stdout.write(out + "\n")
                 stdout.flush()

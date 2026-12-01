@@ -139,23 +139,27 @@ def _render_status(cfg: RouterConfig, store: StateStore, refresh: bool = False, 
     snaps = store.get_all_snapshots()
     cooldowns = store.list_active_cooldowns()
     ready = check_readyz(cfg.server.host, cfg.server.port, timeout=0.8)
+    recs = router.recommend_all_pools(task="general")
 
     payload: dict[str, Any] = {
         "proxy_ready": bool(ready),
         "proxy_pid": read_pid(),
         "proxy_url": f"http://{cfg.server.host}:{cfg.server.port}",
+        "preference_bias": round(router.get_effective_preference_bias(), 4),
         "pools": {},
         "tiers": {},
         "cooldowns": cooldowns,
     }
     for pid, pool in cfg.pools.items():
         snap = snaps.get(pid)
+        rec = recs.get(pid)
         payload["pools"][pid] = {
             "display_name": pool.display_name,
             "probe": pool.probe,
             "control_plane_only": pool.control_plane_only,
             "burn_rate_5h_pct_per_hour": round(store.get_burn_rate(pid, "five_hour"), 2),
             "snapshot": snap.to_dict() if snap else None,
+            "model_recommendation": rec.to_dict() if rec else None,
         }
     for tname in cfg.tiers:
         payload["tiers"][tname] = router.route(
@@ -165,7 +169,7 @@ def _render_status(cfg: RouterConfig, store: StateStore, refresh: bool = False, 
         ).to_dict()
 
     if as_json:
-        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        print(json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False))
         return 0
 
     state_txt = f"ONLINE (http://{cfg.server.host}:{cfg.server.port}/_dashboard)" if ready else "STOPPED"
@@ -174,6 +178,9 @@ def _render_status(cfg: RouterConfig, store: StateStore, refresh: bool = False, 
     for pid, pinfo in payload["pools"].items():
         snap = pinfo["snapshot"]
         burn = pinfo["burn_rate_5h_pct_per_hour"]
+        rec = pinfo.get("model_recommendation") or {}
+        rec_model = rec.get("new_session_model") or "-"
+        rec_pace = rec.get("pace_state") or "unknown"
         if not snap:
             print(f"  [{pid:18s}] no snapshot yet (run `qrouter status --refresh`)")
             continue
@@ -188,7 +195,9 @@ def _render_status(cfg: RouterConfig, store: StateStore, refresh: bool = False, 
         wk_s = f"{wk:5.1f}%" if wk is not None else "   n/a"
         mo_s = f"{mo:5.1f}%" if mo is not None else "   n/a"
         tag = "THROTTLED" if snap.get("throttled_until") else snap["source"]
-        print(f"  [{pid:18s}] 5h:{fh_s} | wk:{wk_s} | mo:{mo_s} | burn:{burn:5.1f}%/h  [{tag}]")
+        print(
+            f"  [{pid:18s}] 5h:{fh_s} | wk:{wk_s} | mo:{mo_s} | burn:{burn:5.1f}%/h  [{tag}]  rec:{rec_model} ({rec_pace})"
+        )
     print()
     print("Tier Recommendations:")
     for tname, tinfo in payload["tiers"].items():
@@ -210,6 +219,62 @@ def _cmd_status(args: argparse.Namespace) -> int:
     store = StateStore(cfg.server.state_db, audit_log_path=cfg.server.audit_log)
     try:
         return _render_status(cfg, store, refresh=args.refresh, as_json=args.json)
+    finally:
+        store.close()
+
+
+def _cmd_recommend(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    store = StateStore(cfg.server.state_db, audit_log_path=cfg.server.audit_log)
+    try:
+        router = PacingRouter(cfg, store)
+        if args.pool:
+            if args.pool not in cfg.pools:
+                print(f"Unknown pool '{args.pool}'. Configured pools: {', '.join(cfg.pools)}", file=sys.stderr)
+                return 1
+            rec = router.recommend_pool_models(
+                args.pool,
+                task=args.task,
+                tier=args.tier,
+                context_tokens=args.context_tokens,
+                current_model=args.current_model,
+                session_id=args.session,
+            )
+            if args.json:
+                print(json.dumps(rec.to_dict(), indent=2, ensure_ascii=False, allow_nan=False))
+            else:
+                print(
+                    f"[{rec.pool_id}] status={rec.status} | pace={rec.pace_state} | "
+                    f"new_session={rec.new_session_model or 'NONE'} | wall={rec.wall_display}"
+                )
+                if rec.active_session:
+                    a = rec.active_session
+                    print(f"  active_session: action={a.action} target={a.target_model or '-'} ({a.reason})")
+                for c in rec.candidates:
+                    flag = "PARETO" if c.pareto_optimal else (f"dom({','.join(c.dominated_by)})" if c.dominated_by else c.reason)
+                    print(
+                        f"  - {c.model_id:22s} Q={c.task_quality:5.1f} cost={c.display_cost:8s} "
+                        f"eff={c.effective_cost:5.2f} [{flag}]"
+                    )
+            return 0 if rec.status == "ok" else 1
+
+        recs = router.recommend_all_pools(task=args.task, context_tokens=args.context_tokens)
+        if args.json:
+            print(
+                json.dumps(
+                    {"recommendations": {k: v.to_dict() for k, v in recs.items()}},
+                    indent=2,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                )
+            )
+        else:
+            for pid, rec in recs.items():
+                print(
+                    f"[{pid:18s}] status={rec.status:16s} pace={rec.pace_state:21s} "
+                    f"new_session={rec.new_session_model or 'NONE'} (wall={rec.wall_display})"
+                )
+        return 0
     finally:
         store.close()
 
@@ -240,7 +305,7 @@ def _cmd_route(args: argparse.Namespace) -> int:
             session_id=args.session,
             include_control_plane=args.include_control_plane,
         )
-        print(json.dumps(dec.to_dict(), indent=2, ensure_ascii=False))
+        print(json.dumps(dec.to_dict(), indent=2, ensure_ascii=False, allow_nan=False))
         return 0 if dec.selected else 1
     finally:
         store.close()
@@ -264,7 +329,7 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
         )
         scheduler = ProbeScheduler(cfg, store, create_default_registry())
         snap = scheduler.refresh_pool(cfg.pools[args.pool])
-        print(json.dumps({"pool": args.pool, "state": state, "snapshot": snap.to_dict()}, indent=2, ensure_ascii=False))
+        print(json.dumps({"pool": args.pool, "state": state, "snapshot": snap.to_dict()}, indent=2, ensure_ascii=False, allow_nan=False))
         return 0
     finally:
         store.close()
@@ -298,7 +363,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 def _cmd_integrate(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     result = integrate_harness(args.harness, cfg, apply=args.apply)
-    print(json.dumps(result, indent=2, ensure_ascii=False))
+    print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
     if not args.apply and args.harness in ("agy", "hermes", "codex"):
         print("\nDry-run only. Re-run with `--apply` to write changes (original files will be backed up automatically).")
     return 0
@@ -371,10 +436,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--no-browser", action="store_true", help="Print the console URL without opening a browser")
     p_ui.set_defaults(func=_cmd_ui)
 
-    p_status = sub.add_parser("status", help="Show live quota status and tier recommendations")
+    p_status = sub.add_parser("status", help="Show live quota status, model recommendations, and tier picks")
     p_status.add_argument("--refresh", action="store_true", help="Run live probe adapters before displaying")
     p_status.add_argument("--json", action="store_true", help="Output machine-readable JSON")
     p_status.set_defaults(func=_cmd_status)
+
+    p_rec = sub.add_parser("recommend", help="Inspect burn-rate-aware per-pool model recommendations & Pareto frontier")
+    p_rec.add_argument("--pool", default=None, help="Specific pool ID (omit for all pools)")
+    p_rec.add_argument("--tier", default=None, help="Optional tier filter for per-candidate cutoffs")
+    p_rec.add_argument("--task", default="general", choices=["long", "fast", "boss", "general"])
+    p_rec.add_argument("--context-tokens", type=int, default=0)
+    p_rec.add_argument("--current-model", default=None)
+    p_rec.add_argument("--session", default=None)
+    p_rec.add_argument("--json", action="store_true")
+    p_rec.set_defaults(func=_cmd_recommend)
 
     p_watch = sub.add_parser("watch", help="Live terminal dashboard refreshing every N seconds")
     p_watch.add_argument("-n", "--interval", type=float, default=5.0)

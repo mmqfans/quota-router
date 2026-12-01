@@ -27,7 +27,7 @@ _VALID_POOL_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,48}$")
 
 
 def _toml_str(val: str) -> str:
-    return json.dumps(val, ensure_ascii=False)
+    return json.dumps(val, ensure_ascii=False, allow_nan=False)
 
 
 def _toml_val(val: Any) -> str:
@@ -121,6 +121,17 @@ def serialize_config_to_toml(cfg: RouterConfig) -> str:
             f"default_monthly_cutoff_pct = {cfg.pacing.default_monthly_cutoff_pct}",
             f"session_ttl_seconds = {cfg.pacing.session_ttl_seconds}",
             f"default_cooldown_seconds = {cfg.pacing.default_cooldown_seconds}",
+            f"preference_bias = {cfg.pacing.preference_bias}",
+            f"context_safety_margin = {cfg.pacing.context_safety_margin}",
+            f"reserved_output_tokens = {cfg.pacing.reserved_output_tokens}",
+            f"protocol_overhead_tokens = {cfg.pacing.protocol_overhead_tokens}",
+            f"stale_snapshot_seconds = {cfg.pacing.stale_snapshot_seconds}",
+            f"switch_horizon_turns = {cfg.pacing.switch_horizon_turns}",
+            f"switch_delta_input_tokens = {cfg.pacing.switch_delta_input_tokens}",
+            f"switch_delta_output_tokens = {cfg.pacing.switch_delta_output_tokens}",
+            f"cache_switch_min_gain = {cfg.pacing.cache_switch_min_gain}",
+            f"cache_switch_min_abs_gain = {cfg.pacing.cache_switch_min_abs_gain}",
+            f"min_switch_dwell_seconds = {cfg.pacing.min_switch_dwell_seconds}",
             "",
         ]
     )
@@ -160,6 +171,8 @@ def serialize_config_to_toml(cfg: RouterConfig) -> str:
             lines.append(f"monthly_cutoff_pct = {pool.monthly_cutoff_pct}")
         if pool.dispatch_hint:
             lines.append(f"dispatch_hint = {_toml_str(pool.dispatch_hint)}")
+        if pool.billing_mode and pool.billing_mode != "auto":
+            lines.append(f"billing_mode = {_toml_str(pool.billing_mode)}")
         for k, v in pool.options.items():
             if v is not None and isinstance(v, (bool, int, float, str, list)):
                 lines.append(f"{k} = {_toml_val(v)}")
@@ -175,6 +188,18 @@ def serialize_config_to_toml(cfg: RouterConfig) -> str:
             lines.append(f"[pools.{pid}.models]")
             for mk, mv in pool.models.items():
                 lines.append(f"{_toml_str(mk)} = {_toml_str(mv)}")
+        if pool.model_costs:
+            lines.append(f"[pools.{pid}.model_costs]")
+            for mk, mv in pool.model_costs.items():
+                lines.append(f"{_toml_str(mk)} = {_toml_val(mv)}")
+        if pool.model_overrides:
+            for mk, ov in pool.model_overrides.items():
+                if not isinstance(ov, dict):
+                    continue
+                lines.append(f"[pools.{pid}.model_overrides.{_toml_str(mk)}]")
+                for ok, oval in ov.items():
+                    if oval is not None and isinstance(oval, (bool, int, float, str, list)):
+                        lines.append(f"{ok} = {_toml_val(oval)}")
         if pool.extra_headers:
             lines.append(f"[pools.{pid}.extra_headers]")
             for hk, hv in pool.extra_headers.items():
@@ -257,7 +282,6 @@ def build_pool_from_payload(
     probe = str(payload.get("probe") or ("manual" if control_plane_only else "metering")).strip()
     protocols = [] if control_plane_only else [str(p) for p in (payload.get("protocols") or ["chat_completions"])]
 
-    # Credential handling: reference preferred; optional pasted secret goes ONLY to 0600 .env
     env_var = str(payload.get("env") or "").strip() or None
     env_file = str(payload.get("env_file") or "").strip() or None
     pasted_secret = str(payload.get("pasted_secret") or "").strip()
@@ -310,6 +334,7 @@ def build_pool_from_payload(
         expires_at=str(payload.get("expires_at") or "").strip() or None,
         peak_pricing=peak,
         dispatch_hint=str(payload.get("dispatch_hint") or "").strip(),
+        billing_mode=str(payload.get("billing_mode") or "auto").strip().lower(),
         options=options,
     )
     tiers = [str(t).strip() for t in (payload.get("tiers") or []) if str(t).strip()]
@@ -317,7 +342,15 @@ def build_pool_from_payload(
 
 
 def apply_pool_upsert(cfg: RouterConfig, pool: PoolConfig, tiers: list[str]) -> None:
-    """Update RouterConfig in memory and attach the pool's primary model to selected tiers."""
+    """Update RouterConfig in memory (preserving existing cost/override metadata) and attach to selected tiers."""
+    existing = cfg.pools.get(pool.pool_id)
+    if existing is not None:
+        if not pool.model_costs and existing.model_costs:
+            pool.model_costs = dict(existing.model_costs)
+        if not pool.model_overrides and existing.model_overrides:
+            pool.model_overrides = {k: dict(v) for k, v in existing.model_overrides.items()}
+        if pool.billing_mode == "auto" and existing.billing_mode != "auto":
+            pool.billing_mode = existing.billing_mode
     cfg.pools[pool.pool_id] = pool
     primary_model = next(iter(pool.models.keys()))
     for tname in tiers:

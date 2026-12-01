@@ -30,6 +30,9 @@ package-dir = {"" = "src"}
 where = ["src"]
 include = ["quota_router*"]
 
+[tool.setuptools.package-data]
+quota_router = ["data/*.json"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
