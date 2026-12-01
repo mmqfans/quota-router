@@ -23,8 +23,11 @@
    - 长会话档位（`auto:long`）默认保持会话粘性，避免中途乱切击穿 Prompt Cache；短单发档位（`auto:fast`）按请求实时均衡。
 4. **把无法走代理的封闭 OAuth / App 套餐也纳入统一调度**
    - 封闭客户端或 OAuth 订阅可以作为控制面池录入，在网页控制台一键校准已用比例或标记限流冷却，AI 调度时一并纳入决策。
-5. **让任意 AI 助手直接感知额度状态（MCP + 斜杠命令）**
-   - 通过内置 MCP 服务，AI 助手可以在派发任务前主动查额度（`get_quota_status`）、选最优池和模型（`recommend_route`）、上报限流校准（`report_pool_event`），并直接给出可点击的控制台入口（`get_console_url`）。
+5. **根据实时消耗速率，自动推荐池内最合适的模型**
+   - 综合多窗口燃速、三维模型能力（`coding` / `reasoning` / `speed`）与池内单位一致的相对成本，基于严格 Pareto 前沿为新会话推荐最优模型；对已有长上下文的活跃会话，提供兼顾 Prompt Cache 重建成本的闭式 `StayCost` vs. `SwitchCost` 切换建议。
+   - 网页控制台内置**模型偏好滑块**（`-1.0` 省额度 ～ `+1.0` 优先质量），实时同步至 Proxy / CLI / MCP，且绝不覆盖硬限流或撞墙保护。
+6. **让任意 AI 助手直接感知额度与模型建议（MCP + 斜杠命令）**
+   - 通过内置 MCP 服务，AI 助手可以在派发任务前主动查额度（`get_quota_status`）、选最优池（`recommend_route`）、查询单池模型推荐（`recommend_pool_models`）、确认模型切换（`ack_model_switch`）、上报限流校准（`report_pool_event`），并直接给出可点击的控制台入口（`get_console_url`）。
 
 ## 核心功能一览
 
@@ -39,6 +42,12 @@
 - **Gemini CLI / Antigravity**：内置 `gemini-extension.json`、`AGENTS.md` 与 `commands/quota-*.toml`（提供 `/quota-console`、`/quota-status`、`/quota-route`）。
 - **OpenCode / Cursor / Windsurf 等通用工具**：内置 `opencode.json`、`.mcp.json`、`plugin.json` 与通用跨工具技能 `skills/quota-router/SKILL.md`。
 - **安全可逆的 CLI 集成**：提供零侵入启动器 `qrouter run <harness>`，以及默认 `--dry-run` 预览、自动备份、随时 `qrouter revert` 一键还原的持久化集成。
+
+### 基于消耗速率的单池模型推荐引擎
+- **模型无关的四级能力目录**：内置打包模型目录（`data/catalog.json`）、可选本地自定义目录（`~/.config/quota-router/catalog.json`）、词边界启发式兜底，以及池级 `billing_mode`（`credits` / `usd`）、`model_costs` 与 `model_overrides` 覆盖。
+- **严格 Pareto 前沿与连续燃速节流**：池内成本按同一计费单位无量纲归一化（不混算积分与美元），结合多窗口滞回状态（`fast_burn` / `balanced` / `slow_burn`），按任务类型（`long` / `fast` / `boss` / `general`）推荐帕累托最优模型。
+- **长上下文与 Prompt Cache 安全护栏**：强制校验上下文容量上限（超限或未知容量 Fail-Closed），并通过多轮闭式成本模型计算留守与切换收益，防止长对话中途盲目切模型击穿缓存。
+- **Web / CLI / HTTP API / MCP 全端一致**：在控制台 `/_dashboard` 查看各池燃速徽章、可折叠透明 Pareto 候选表与模型偏好滑块（`POST/DELETE /_api/preferences`），或在终端运行 `qrouter recommend`、调用 `GET /_api/recommend` 与 MCP `recommend_pool_models`。
 
 ### 零依赖流式代理 & Pacing 调度引擎
 - **零强制第三方依赖**：纯 Python 3.11+ 标准库运行（`tomllib`、`sqlite3`、`http.client`、`ssl`），告别依赖冲突；需要 `.yaml` 配置时可选装 `PyYAML`。
@@ -83,7 +92,8 @@ qrouter ui
 | `qrouter doctor [--probe]` | 校验配置、凭证可用性（脱敏）与探针健康状态 |
 | `qrouter start` / `stop` | 启动 / 停止后台代理守护进程 |
 | `qrouter serve` | 前台运行代理服务 |
-| `qrouter status [--refresh] [--json]` | 查看各池配额、5h 燃速、冷却与各档位推荐 |
+| `qrouter status [--refresh] [--json]` | 查看各池配额、5h 燃速、单池推荐模型、冷却与各档位推荐 |
+| `qrouter recommend [--pool P] [--task long\|fast\|boss\|general] [--context-tokens N] [--current-model M] [--json]` | 查看基于消耗速率的单池模型推荐、Pareto 前沿与长会话切换建议 |
 | `qrouter watch [-n 5]` | 终端实时刷新看板 |
 | `qrouter route <model_or_tier>` | 查看指定模型或 `auto:<tier>` 的详细 Pacing 评分 |
 | `qrouter calibrate <pool> ...` | 手动校准封闭池用量或标记限流冷却 |
@@ -97,6 +107,7 @@ qrouter ui
 
 - [架构设计与协议边界](docs/ARCHITECTURE.md)
 - [Tiered Pacing 与 EWMA 算法](docs/PACING_ALGORITHM.md)
+- [单池消耗速率模型推荐设计规范](docs/MODEL_RECOMMENDATION_DESIGN.md)
 - [多 Harness 接入指南](docs/HARNESS_INTEGRATION.md)
 - [自定义套餐探针开发指南](docs/ADAPTER_GUIDE.md)
 - [通用跨 Harness 技能（SKILL.md）](skills/quota-router/SKILL.md)

@@ -23,8 +23,11 @@ If you use more than one AI subscription, coding plan, or API provider, `quota-r
    - Sticky tiers (`auto:long`) keep each conversation pinned to the same pool to preserve prompt caching, while burst tiers (`auto:fast`) rebalance every request.
 4. **Keep closed OAuth / App subscriptions in the same schedule**
    - Even subscriptions that cannot route through a local API proxy can be tracked as control-plane pools, calibrated in one click from the Web Console or via MCP, and included in AI routing recommendations.
-5. **Give every AI coding harness live quota awareness via MCP & slash commands**
-   - Your AI assistant can check remaining quota (`get_quota_status`), ask which pool/model to use (`recommend_route`), calibrate throttled pools (`report_pool_event`), and surface a clickable link to the Web Console (`get_console_url`).
+5. **Recommend the right model inside each pool based on live burn rate**
+   - Automatically weighs multi-window burn rate, 3D model capabilities (`coding`, `reasoning`, `speed`), and unit-safe intra-pool cost on a strict Pareto frontier to recommend the best model for new sessions — plus cache-aware `StayCost` vs. `SwitchCost` advice for active long-context sessions.
+   - Adjust the **Preference Bias slider** (`-1.0` Save Quota to `+1.0` Max Quality) in the Web Console without ever weakening hard rate-limit or wall-imminent safety gates.
+6. **Give every AI coding harness live quota & model awareness via MCP & slash commands**
+   - Your AI assistant can check remaining quota (`get_quota_status`), pick the best pool (`recommend_route`), get per-pool model recommendations (`recommend_pool_models`), acknowledge switches (`ack_model_switch`), calibrate throttled pools (`report_pool_event`), and surface a clickable link to the Web Console (`get_console_url`).
 
 ## Feature Highlights
 
@@ -39,6 +42,12 @@ If you use more than one AI subscription, coding plan, or API provider, `quota-r
 - **Gemini CLI / Antigravity**: Ships `gemini-extension.json`, `AGENTS.md`, and `commands/quota-*.toml` (`/quota-console`, `/quota-status`, `/quota-route`).
 - **OpenCode & Generic MCP Harnesses**: Ships `opencode.json`, `.mcp.json`, `plugin.json`, and universal `skills/quota-router/SKILL.md`.
 - **Safe CLI Integration**: Zero-invasion `qrouter run <harness>` launcher plus `--dry-run`, automatic backup, and one-command `qrouter revert <harness>`.
+
+### Burn-Rate-Aware Per-Pool Model Recommendation
+- **Model-agnostic 4-tier catalog**: Built-in packaged model catalog (`data/catalog.json`), optional user catalog (`~/.config/quota-router/catalog.json`), token-boundary heuristic fallback, and per-pool `billing_mode` (`credits` / `usd`), `model_costs`, and `model_overrides`.
+- **Strict Pareto frontier & continuous burn-rate pacing**: Normalizes intra-pool costs without mixing billing units, computes continuous headroom budget (`fast_burn` / `balanced` / `slow_burn`) with hysteresis, and picks the best Pareto-optimal model for `long`, `fast`, `boss`, or `general` tasks.
+- **Long-context & Prompt Cache safety**: Enforces hard context-window guards (fail-closed on overflow or unknown capacity) and closed-form multi-turn `StayCost` vs. `SwitchCost` analysis so active long-context sessions do not waste quota rebuilding prompt caches unnecessarily.
+- **Unified across Web Console, CLI, HTTP API, and MCP**: Inspect per-pool pace badges and collapsible Pareto tables in `/_dashboard`, tune the debounced preference slider (`POST/DELETE /_api/preferences`), query `qrouter recommend` or `GET /_api/recommend`, or call `recommend_pool_models` via MCP.
 
 ### Core Proxy & Pacing Engine
 - **Zero mandatory dependencies**: Pure Python 3.11+ standard library (`tomllib`, `sqlite3`, `http.client`, `ssl`). Optional `PyYAML` extra for `.yaml` configs.
@@ -83,7 +92,8 @@ qrouter ui
 | `qrouter doctor [--probe]` | Validate config, credential presence (masked), and probe health |
 | `qrouter start` / `stop` | Manage background proxy daemon |
 | `qrouter serve` | Run proxy in foreground |
-| `qrouter status [--refresh] [--json]` | Show pool quotas, 5h burn rates, cooldowns, and tier picks |
+| `qrouter status [--refresh] [--json]` | Show pool quotas, 5h burn rates, per-pool model picks, cooldowns, and tier picks |
+| `qrouter recommend [--pool P] [--task long\|fast\|boss\|general] [--context-tokens N] [--current-model M] [--json]` | Inspect burn-rate-aware per-pool model recommendations, Pareto frontier, and active-session switch advice |
 | `qrouter watch [-n 5]` | Live refreshing terminal dashboard |
 | `qrouter route <model_or_tier>` | Inspect exact pacing scores for a model or `auto:<tier>` |
 | `qrouter calibrate <pool> ...` | Calibrate closed/manual pools or mark throttling |
@@ -97,6 +107,7 @@ qrouter ui
 
 - [Architecture & Protocol Design](docs/ARCHITECTURE.md)
 - [Tiered Pacing & EWMA Algorithm](docs/PACING_ALGORITHM.md)
+- [Burn-Rate-Aware Model Recommendation Spec](docs/MODEL_RECOMMENDATION_DESIGN.md)
 - [Harness Integration Guide](docs/HARNESS_INTEGRATION.md)
 - [Writing Custom Probe Adapters](docs/ADAPTER_GUIDE.md)
 - [Universal Cross-Harness Skill](skills/quota-router/SKILL.md)
