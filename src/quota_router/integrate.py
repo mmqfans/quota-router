@@ -71,7 +71,7 @@ def revert_harness(harness: str, backup_dir: Path = BACKUP_DIR) -> tuple[bool, s
 
 
 def _find_repo_root() -> Path | None:
-    for root in (Path(__file__).resolve().parents[2], Path.cwd()):
+    for root in (Path(__file__).resolve().parents[2], Path.cwd(), Path(__file__).resolve().parent / "data" / "bundled"):
         if (root / "skills" / "quota-router" / "SKILL.md").is_file():
             return root
     return None
@@ -129,9 +129,9 @@ def integrate_harness(
             f'wire_api = "responses"\n\n'
             f"[mcp_servers.quota-router]\n"
             f'command = "{py_bin}"\n'
-            f'args = ["-m", "quota_router", "mcp"'
+            f'args = ["-m", "quota_router"'
             + (f', "--config", {cfg_arg}' if cfg_arg else "")
-            + "]\n"
+            + ', "mcp"]\n'
             f"{CODEX_BLOCK_END}\n"
         )
         action = f"Append non-destructive [model_providers.quota-router] & [mcp_servers.quota-router] to {target}"
@@ -169,8 +169,9 @@ def integrate_harness(
             "mcpServers": {
                 "quota-router": {
                     "command": py_bin,
-                    "args": ["-m", "quota_router", "mcp"]
-                    + (["--config", config.config_path] if config.config_path else []),
+                    "args": ["-m", "quota_router"]
+                    + (["--config", config.config_path] if config.config_path else [])
+                    + ["mcp"],
                 }
             }
         }
@@ -212,8 +213,8 @@ def integrate_harness(
             "    args:\n"
             "      - -m\n"
             "      - quota_router\n"
-            "      - mcp\n"
             + (f"      - --config\n      - {config.config_path}\n" if config.config_path else "")
+            + "      - mcp\n"
             + "    enabled: true\n"
         )
         plugin_dst = home / ".hermes" / "plugins" / "quota-router"

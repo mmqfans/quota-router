@@ -31,7 +31,7 @@ where = ["src"]
 include = ["quota_router*"]
 
 [tool.setuptools.package-data]
-quota_router = ["data/*.json"]
+quota_router = ["data/*.json", "data/bundled/*", "data/bundled/desktop/*", "data/bundled/skills/quota-router/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

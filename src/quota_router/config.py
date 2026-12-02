@@ -146,12 +146,21 @@ class TierCandidate:
     max_monthly_pct: float | None = None
 
 
+VALID_PROTOCOLS = frozenset({"chat_completions", "responses", "messages"})
+
+
 @dataclass
 class TierConfig:
     name: str
     description: str = ""
     sticky: bool = False
     max_context_tokens: int | None = None
+    task: str = "general"
+    preferred_protocol: str | None = None
+    avoid_same_family_as: list[str] = field(default_factory=list)
+    family_conflict_penalty: float = 50.0
+    strict_cross_family: bool = False
+    role_score_weight: float = 0.0
     candidates: list[TierCandidate] = field(default_factory=list)
 
 
@@ -202,13 +211,85 @@ class RouterConfig:
         _check_range("pacing.cache_switch_min_abs_gain", p.cache_switch_min_abs_gain, 0.0, 100.0)
         _check_range("pacing.min_switch_dwell_seconds", p.min_switch_dwell_seconds, 0.0, max(0.0, float(p.session_ttl_seconds)))
 
+        from quota_router.catalog import FAMILY_NAME_RE, TASK_WEIGHTS
+
         for tier_name, tier in self.tiers.items():
+            if tier.task not in TASK_WEIGHTS:
+                errors.append(
+                    f"Tier '{tier_name}' has unknown task '{tier.task}' (valid: {sorted(TASK_WEIGHTS.keys())})."
+                )
+            _check_range(f"tiers.{tier_name}.family_conflict_penalty", tier.family_conflict_penalty, 0.0, 200.0)
+            _check_range(f"tiers.{tier_name}.role_score_weight", tier.role_score_weight, 0.0, 1.0)
+            if not isinstance(tier.strict_cross_family, bool):
+                errors.append(f"tiers.{tier_name}.strict_cross_family must be boolean.")
+
+            if not isinstance(tier.avoid_same_family_as, list):
+                errors.append(
+                    f"tiers.{tier_name}.avoid_same_family_as must be a list of tier names, "
+                    f"got {type(tier.avoid_same_family_as).__name__}."
+                )
+            else:
+                seen_peers: set[str] = set()
+                for peer in tier.avoid_same_family_as:
+                    if not isinstance(peer, str) or not peer.strip():
+                        errors.append(f"tiers.{tier_name}.avoid_same_family_as contains empty or non-string entry.")
+                        continue
+                    if peer == tier_name:
+                        errors.append(f"tiers.{tier_name}.avoid_same_family_as cannot reference itself.")
+                    elif peer not in self.tiers:
+                        errors.append(f"tiers.{tier_name}.avoid_same_family_as references unknown tier '{peer}'.")
+                    if peer in seen_peers:
+                        errors.append(f"tiers.{tier_name}.avoid_same_family_as contains duplicate peer '{peer}'.")
+                    seen_peers.add(peer)
+
+            enabled_proxy_pools: list[PoolConfig] = []
             for cand in tier.candidates:
                 if cand.pool not in self.pools:
                     errors.append(f"Tier '{tier_name}' references unknown pool '{cand.pool}'.")
+                else:
+                    cpool = self.pools[cand.pool]
+                    if cpool.enabled and not cpool.control_plane_only:
+                        enabled_proxy_pools.append(cpool)
                 _check_cutoff(f"tiers.{tier_name}.{cand.pool}/{cand.model}.max_5h_pct", cand.max_5h_pct)
                 _check_cutoff(f"tiers.{tier_name}.{cand.pool}/{cand.model}.max_weekly_pct", cand.max_weekly_pct)
                 _check_cutoff(f"tiers.{tier_name}.{cand.pool}/{cand.model}.max_monthly_pct", cand.max_monthly_pct)
+
+            if tier.preferred_protocol is not None:
+                if not isinstance(tier.preferred_protocol, str) or tier.preferred_protocol not in VALID_PROTOCOLS:
+                    errors.append(
+                        f"tiers.{tier_name}.preferred_protocol must be one of {sorted(VALID_PROTOCOLS)}, "
+                        f"got {tier.preferred_protocol!r}."
+                    )
+                elif enabled_proxy_pools and not any(
+                    tier.preferred_protocol in (cp.protocols or []) for cp in enabled_proxy_pools
+                ):
+                    errors.append(
+                        f"tiers.{tier_name}.preferred_protocol '{tier.preferred_protocol}' is not supported by "
+                        "any enabled non-control-plane candidate pool."
+                    )
+
+        # DFS cycle detection on avoid_same_family_as graph
+        visit_state: dict[str, int] = {}
+
+        def _dfs_cycle(node: str, path: list[str]) -> None:
+            visit_state[node] = 1
+            tcfg = self.tiers.get(node)
+            peers = tcfg.avoid_same_family_as if (tcfg and isinstance(tcfg.avoid_same_family_as, list)) else []
+            for nxt in peers:
+                if not isinstance(nxt, str) or nxt not in self.tiers or nxt == node:
+                    continue
+                st = visit_state.get(nxt, 0)
+                if st == 1:
+                    cycle_start = path.index(nxt) if nxt in path else 0
+                    cycle_str = " -> ".join(path[cycle_start:] + [nxt])
+                    errors.append(f"tiers.avoid_same_family_as contains a cycle: {cycle_str}.")
+                elif st == 0:
+                    _dfs_cycle(nxt, path + [nxt])
+            visit_state[node] = 2
+
+        for tname in self.tiers:
+            if visit_state.get(tname, 0) == 0:
+                _dfs_cycle(tname, [tname])
 
         for pool_id, pool in self.pools.items():
             if not pool.control_plane_only:
@@ -225,6 +306,18 @@ class RouterConfig:
                 _check_range(f"pools.{pool_id}.peak_pricing.multiplier", pool.peak_pricing.multiplier, 1.0, 20.0)
             for mid, cost_v in pool.model_costs.items():
                 _check_range(f"pools.{pool_id}.model_costs.{mid}", cost_v, 0.0, 1e12)
+            for mid, ov in pool.model_overrides.items():
+                if not isinstance(ov, dict):
+                    continue
+                if "writing" in ov and ov["writing"] is not None:
+                    _check_range(f"pools.{pool_id}.model_overrides.{mid}.writing", ov["writing"], 0.0, 100.0)
+                if "family" in ov and ov["family"] is not None:
+                    fam_v = ov["family"]
+                    if not isinstance(fam_v, str) or not FAMILY_NAME_RE.match(fam_v.strip().lower()):
+                        errors.append(
+                            f"pools.{pool_id}.model_overrides.{mid}.family must match ^[a-z0-9_-]{{1,32}}$, "
+                            f"got {fam_v!r}."
+                        )
 
         return errors
 
@@ -406,6 +499,12 @@ def _build_config(raw: dict[str, Any], config_path: str | None = None) -> Router
                     ),
                 )
             )
+        raw_avoid = t_raw.get("avoid_same_family_as", [])
+        raw_pen = t_raw.get("family_conflict_penalty", 50.0)
+        raw_rsw = t_raw.get("role_score_weight", 0.0)
+        raw_pref_proto = t_raw.get("preferred_protocol")
+        if isinstance(raw_pref_proto, str):
+            raw_pref_proto = raw_pref_proto.strip() or None
         tiers[tier_name] = TierConfig(
             name=tier_name,
             description=str(t_raw.get("description", "")),
@@ -413,6 +512,12 @@ def _build_config(raw: dict[str, Any], config_path: str | None = None) -> Router
             max_context_tokens=(
                 int(t_raw["max_context_tokens"]) if t_raw.get("max_context_tokens") is not None else None
             ),
+            task=str(t_raw.get("task", "general")).strip().lower() or "general",
+            preferred_protocol=raw_pref_proto,
+            avoid_same_family_as=raw_avoid if not isinstance(raw_avoid, list) else list(raw_avoid),
+            family_conflict_penalty=raw_pen if isinstance(raw_pen, bool) else float(raw_pen),
+            strict_cross_family=t_raw.get("strict_cross_family", False),
+            role_score_weight=raw_rsw if isinstance(raw_rsw, bool) else float(raw_rsw),
             candidates=cands,
         )
 

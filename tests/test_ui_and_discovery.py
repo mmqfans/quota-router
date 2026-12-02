@@ -216,5 +216,153 @@ class TestUIAndDiscovery(unittest.TestCase):
                 store.close()
 
 
+    def test_switch_model_endpoint_updates_active_model_and_enforces_csrf(self) -> None:
+        self.assertIn("当前模型", dashboard.DASHBOARD_HTML)
+        self.assertIn("一键切换", dashboard.DASHBOARD_HTML)
+        self.assertIn("/switch-model", dashboard.DASHBOARD_HTML)
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.toml"
+            cfg = load_config_from_dict(
+                {
+                    "server": {"host": "127.0.0.1", "port": 41580},
+                    "pools": {
+                        "p1": {
+                            "display_name": "Pool 1",
+                            "probe": "manual",
+                            "base_url": "https://api.example.com/v1",
+                            "models": {"m-fast": "m-fast", "m-strong": "m-strong"},
+                        }
+                    },
+                    "tiers": {
+                        "long": {
+                            "sticky": True,
+                            "candidates": [{"pool": "p1", "model": "m-fast", "priority": 10.0}],
+                        }
+                    },
+                }
+            )
+            cfg.config_path = str(cfg_path)
+            store = StateStore(":memory:")
+            srv = InMemConsoleServer(cfg, store, PacingRouter(cfg, store))
+            try:
+                # Missing X-QRouter-CSRF must fail with 403
+                code_no_csrf, _, _ = _call_console(
+                    srv,
+                    "POST",
+                    "/_api/pools/p1/switch-model",
+                    {"model": "m-strong"},
+                    headers={"Origin": "http://localhost:41580"},
+                )
+                self.assertEqual(code_no_csrf, 403)
+
+                # Valid strict CSRF switches active model and updates tier candidate
+                code_ok, _, body_ok = _call_console(
+                    srv,
+                    "POST",
+                    "/_api/pools/p1/switch-model",
+                    {"model": "m-strong"},
+                    headers={"Origin": "http://localhost:41580", "X-QRouter-CSRF": "1"},
+                )
+                self.assertEqual(code_ok, 200)
+                resp = json.loads(body_ok)
+                self.assertTrue(resp["ok"])
+                self.assertEqual(resp["active_model"], "m-strong")
+                self.assertEqual(resp["updated_tiers"], ["long"])
+                self.assertEqual(cfg.tiers["long"].candidates[0].model, "m-strong")
+                status_payload = srv.build_status_payload()
+                self.assertEqual(status_payload["pools"]["p1"]["active_model"], "m-strong")
+            finally:
+                store.close()
+
+    def test_payg_api_card_status_usage_and_deepseek_balance(self) -> None:
+        self.assertIn("API 按量计价", dashboard.DASHBOARD_HTML)
+        self.assertIn("payg-pools", dashboard.DASHBOARD_HTML)
+        self.assertNotIn("innerHTML", dashboard.DASHBOARD_HTML)
+        from quota_router.probes.metering import MeteringPoolProbe
+
+        cfg = load_config_from_dict(
+            {
+                "server": {"host": "127.0.0.1", "port": 41580},
+                "pools": {
+                    "deepseek": {
+                        "display_name": "DeepSeek API",
+                        "probe": "metering",
+                        "base_url": "https://api.deepseek.com/v1",
+                        "credential": {"env": "TEST_DS_BALANCE_KEY"},
+                        "models": {"deepseek-chat": "deepseek-chat", "deepseek-reasoner": "deepseek-reasoner"},
+                    },
+                    "cc": {
+                        "display_name": "CommandCode",
+                        "probe": "commandcode",
+                        "base_url": "https://api.commandcode.ai/provider/v1",
+                        "models": {"claude-haiku-5-5": "claude-haiku-5-5"},
+                    },
+                },
+                "tiers": {
+                    "long": {
+                        "candidates": [{"pool": "deepseek", "model": "deepseek-chat", "priority": 10.0}],
+                    }
+                },
+            }
+        )
+        store = StateStore(":memory:")
+        try:
+            store.record_request(
+                protocol="chat_completions",
+                tier="long",
+                pool_id="deepseek",
+                model="deepseek-chat",
+                upstream_model="deepseek-chat",
+                status_code=200,
+                latency_ms=320.0,
+                prompt_tokens=100_000,
+                completion_tokens=20_000,
+            )
+
+            class _FakeResp:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def read(self):
+                    return json.dumps(
+                        {
+                            "is_available": True,
+                            "balance_infos": [
+                                {
+                                    "currency": "CNY",
+                                    "total_balance": "42.50",
+                                    "granted_balance": "2.50",
+                                    "topped_up_balance": "40.00",
+                                }
+                            ],
+                        }
+                    ).encode("utf-8")
+
+            with (
+                patch.dict(os.environ, {"TEST_DS_BALANCE_KEY": "sk-test-ds-key"}, clear=False),
+                patch("urllib.request.urlopen", return_value=_FakeResp()),
+            ):
+                snap = MeteringPoolProbe().fetch(cfg.pools["deepseek"], store)
+            self.assertTrue(snap.ok)
+            self.assertEqual(snap.metadata["balance"]["currency"], "CNY")
+            self.assertAlmostEqual(snap.metadata["balance"]["total"], 42.5)
+            store.save_snapshot(snap)
+
+            srv = InMemConsoleServer(cfg, store, PacingRouter(cfg, store))
+            status = srv.build_status_payload()
+            self.assertEqual(status["pools"]["deepseek"]["pool_kind"], "payg_api")
+            self.assertEqual(status["pools"]["cc"]["pool_kind"], "quota_plan")
+            usage = status["pools"]["deepseek"]["api_usage"]
+            self.assertEqual(usage["requests_24h"], 1)
+            self.assertEqual(usage["total_tokens_24h"], 120_000)
+            self.assertGreater(usage["est_cost_usd_24h"], 0.0)
+            self.assertAlmostEqual(usage["balance"]["total"], 42.5)
+        finally:
+            store.close()
+
+
 if __name__ == "__main__":
     unittest.main()

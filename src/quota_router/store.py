@@ -827,3 +827,20 @@ class StateStore:
                 (limit,),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def get_latest_tier_2xx_model(self, tier: str, *, min_ts: float = 0.0) -> tuple[str, str, float] | None:
+        """Return (pool_id, model, ts) for the latest 2xx request on `tier` with ts >= min_ts."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT pool_id, model, ts
+                FROM request_events
+                WHERE tier = ? AND status_code >= 200 AND status_code < 300 AND ts >= ?
+                ORDER BY ts DESC, id DESC
+                LIMIT 1
+                """,
+                (tier, float(min_ts)),
+            ).fetchone()
+        if not row:
+            return None
+        return str(row["pool_id"]), str(row["model"]), float(row["ts"])

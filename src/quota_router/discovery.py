@@ -19,9 +19,9 @@ COMMON_ENV_HINTS: list[tuple[str, str, str, list[str]]] = [
     ("ANTHROPIC_API_KEY", "Anthropic API", "https://api.anthropic.com", ["messages"]),
     ("DEEPSEEK_API_KEY", "DeepSeek API", "https://api.deepseek.com/v1", ["chat_completions"]),
     ("OPENROUTER_API_KEY", "OpenRouter", "https://openrouter.ai/api/v1", ["chat_completions"]),
-    ("OPENCODE_GO_API_KEY", "CLI Quota Plan", "https://opencode.ai/zen/go/v1", ["chat_completions", "responses"]),
-    ("COMMANDCODE_API_KEY", "HTTP Billing Plan", "https://api.commandcode.ai/provider/v1", ["chat_completions", "messages"]),
-    ("ARK_API_KEY", "Volcengine Plan", "https://ark.cn-beijing.volces.com/api/plan/v3", ["chat_completions"]),
+    ("OPENCODE_GO_API_KEY", "OpenCode Go", "https://opencode.ai/zen/go/v1", ["chat_completions", "responses"]),
+    ("COMMANDCODE_API_KEY", "CommandCode", "https://api.commandcode.ai/provider/v1", ["chat_completions", "messages"]),
+    ("ARK_API_KEY", "Volcengine Ark", "https://ark.cn-beijing.volces.com/api/plan/v3", ["chat_completions"]),
     ("GLM_API_KEY", "GLM Coding API", "https://open.bigmodel.cn/api/v1", ["responses", "chat_completions"]),
 ]
 
@@ -33,7 +33,7 @@ def infer_probe_from_url(base_url: str, hint_name: str = "") -> str:
         return "commandcode"
     if "opencode" in hay:
         return "opencode_go"
-    if "volces.com" in hay or "ark" in hay:
+    if "volces.com" in hay or re.search(r"(?:^|[^a-z0-9])ark(?:[^a-z0-9]|$)", hay):
         return "volcengine_ark"
     return "metering"
 
@@ -134,6 +134,61 @@ def _scan_hermes_config(home: Path) -> list[dict[str, Any]]:
     ]
 
 
+def _extract_env_file_keys(path: Path) -> set[str]:
+    """Return declared variable NAMES only from a dotenv file (never reads or exposes values)."""
+    keys: set[str] = set()
+    if not path.is_file():
+        return keys
+    try:
+        content = path.read_text(encoding="utf-8-sig", errors="ignore")
+    except OSError:
+        return keys
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export ") or line.startswith("export\t"):
+            line = line[6:].strip()
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        if k and v.strip().strip("\"'"):
+            keys.add(k)
+    return keys
+
+
+def _scan_dotenv_files(home: Path) -> list[dict[str, Any]]:
+    """Detect common API key variable NAMES in local dotenv files (never returns secret values)."""
+    candidates = [
+        (home / ".config" / "quota-router" / ".env", "~/.config/quota-router/.env"),
+        (home / ".hermes" / ".env", "~/.hermes/.env"),
+    ]
+    found: list[dict[str, Any]] = []
+    seen_envs: set[str] = set()
+    for path, display_path in candidates:
+        keys = _extract_env_file_keys(path)
+        if not keys:
+            continue
+        for env_name, label, base_url, protocols in COMMON_ENV_HINTS:
+            if env_name in keys and env_name not in seen_envs:
+                seen_envs.add(env_name)
+                found.append(
+                    {
+                        "pool_id": _slugify(env_name.replace("_API_KEY", "")),
+                        "display_name": label,
+                        "source": display_path,
+                        "base_url": base_url,
+                        "protocols": protocols,
+                        "probe": infer_probe_from_url(base_url, env_name),
+                        "env": env_name,
+                        "env_file": display_path,
+                        "env_present": True,
+                    }
+                )
+    return found
+
+
 def _scan_env_names() -> list[dict[str, Any]]:
     """Detect presence of common API key env var NAMES only (never inspects or returns secret values)."""
     found: list[dict[str, Any]] = []
@@ -158,7 +213,7 @@ def _scan_env_names() -> list[dict[str, Any]]:
 def discover_local_configs(home_dir: Path | None = None) -> list[dict[str, Any]]:
     """Discover local harness providers and exported API key variable names (zero secrets exposed)."""
     home = home_dir or Path.home()
-    raw_items = _scan_codex_config(home) + _scan_hermes_config(home) + _scan_env_names()
+    raw_items = _scan_codex_config(home) + _scan_hermes_config(home) + _scan_dotenv_files(home) + _scan_env_names()
     deduped: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
     for item in raw_items:

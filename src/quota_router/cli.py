@@ -30,6 +30,7 @@ def _find_example_config() -> Path | None:
     for p in (
         Path(__file__).resolve().parents[2] / "config.example.toml",
         Path.cwd() / "config.example.toml",
+        Path(__file__).resolve().parent / "data" / "bundled" / "config.example.toml",
     ):
         if p.is_file():
             return p
@@ -414,34 +415,41 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"quota-router {__version__}")
     parser.add_argument("-c", "--config", default=None, help="Path to config.toml / config.yaml / config.json")
+    # SUPPRESS keeps a subcommand-level --config from overwriting the top-level value (and vice versa).
+    common_cfg = argparse.ArgumentParser(add_help=False)
+    common_cfg.add_argument(
+        "-c", "--config", default=argparse.SUPPRESS, help="Path to config.toml / config.yaml / config.json"
+    )
 
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_init = sub.add_parser("init", help="Create a starter config.toml")
+    p_init = sub.add_parser("init", parents=[common_cfg], help="Create a starter config.toml")
     p_init.add_argument("-o", "--output", default=None)
     p_init.add_argument("--force", action="store_true")
     p_init.set_defaults(func=_cmd_init)
 
-    p_serve = sub.add_parser("serve", help="Run the proxy server in the foreground")
+    p_serve = sub.add_parser("serve", parents=[common_cfg], help="Run the proxy server in the foreground")
     p_serve.set_defaults(func=_cmd_serve)
 
-    p_start = sub.add_parser("start", help="Start the proxy daemon in the background")
+    p_start = sub.add_parser("start", parents=[common_cfg], help="Start the proxy daemon in the background")
     p_start.set_defaults(func=_cmd_start)
 
-    p_stop = sub.add_parser("stop", help="Stop the background proxy daemon")
+    p_stop = sub.add_parser("stop", parents=[common_cfg], help="Stop the background proxy daemon")
     p_stop.set_defaults(func=_cmd_stop)
 
-    p_ui = sub.add_parser("ui", aliases=["open"], help="Open the interactive Web Console in your browser")
+    p_ui = sub.add_parser("ui", parents=[common_cfg], aliases=["open"], help="Open the interactive Web Console in your browser")
     p_ui.add_argument("--no-start", action="store_true", help="Do not auto-start the proxy daemon if stopped")
     p_ui.add_argument("--no-browser", action="store_true", help="Print the console URL without opening a browser")
     p_ui.set_defaults(func=_cmd_ui)
 
-    p_status = sub.add_parser("status", help="Show live quota status, model recommendations, and tier picks")
+    p_status = sub.add_parser("status", parents=[common_cfg], help="Show live quota status, model recommendations, and tier picks")
     p_status.add_argument("--refresh", action="store_true", help="Run live probe adapters before displaying")
     p_status.add_argument("--json", action="store_true", help="Output machine-readable JSON")
     p_status.set_defaults(func=_cmd_status)
 
-    p_rec = sub.add_parser("recommend", help="Inspect burn-rate-aware per-pool model recommendations & Pareto frontier")
+    p_rec = sub.add_parser(
+        "recommend", parents=[common_cfg], help="Inspect burn-rate-aware per-pool model recommendations & Pareto frontier"
+    )
     p_rec.add_argument("--pool", default=None, help="Specific pool ID (omit for all pools)")
     p_rec.add_argument("--tier", default=None, help="Optional tier filter for per-candidate cutoffs")
     p_rec.add_argument("--task", default="general", choices=["long", "fast", "boss", "general"])
@@ -451,12 +459,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--json", action="store_true")
     p_rec.set_defaults(func=_cmd_recommend)
 
-    p_watch = sub.add_parser("watch", help="Live terminal dashboard refreshing every N seconds")
+    p_watch = sub.add_parser("watch", parents=[common_cfg], help="Live terminal dashboard refreshing every N seconds")
     p_watch.add_argument("-n", "--interval", type=float, default=5.0)
     p_watch.add_argument("--refresh", action="store_true")
     p_watch.set_defaults(func=_cmd_watch)
 
-    p_route = sub.add_parser("route", help="Inspect routing decision and pacing scores for a model/tier")
+    p_route = sub.add_parser("route", parents=[common_cfg], help="Inspect routing decision and pacing scores for a model/tier")
     p_route.add_argument("model", nargs="?", default="auto:long")
     p_route.add_argument("--tier", default=None)
     p_route.add_argument("--protocol", default="chat_completions")
@@ -464,7 +472,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_route.add_argument("--include-control-plane", action="store_true")
     p_route.set_defaults(func=_cmd_route)
 
-    p_cal = sub.add_parser("calibrate", help="Calibrate a manual/closed pool or report throttling")
+    p_cal = sub.add_parser("calibrate", parents=[common_cfg], help="Calibrate a manual/closed pool or report throttling")
     p_cal.add_argument("pool", help="Pool ID to calibrate")
     p_cal.add_argument("--five-hour", type=float, default=None)
     p_cal.add_argument("--weekly", type=float, default=None)
@@ -473,30 +481,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_cal.add_argument("--reset", action="store_true")
     p_cal.set_defaults(func=_cmd_calibrate)
 
-    p_doc = sub.add_parser("doctor", help="Validate config, credentials (redacted), and probe health")
+    p_doc = sub.add_parser("doctor", parents=[common_cfg], help="Validate config, credentials (redacted), and probe health")
     p_doc.add_argument("--probe", action="store_true", help="Actively invoke all probe adapters")
     p_doc.set_defaults(func=_cmd_doctor)
 
-    p_int = sub.add_parser("integrate", help="Preview (--dry-run) or apply harness integration (agy/hermes/codex)")
+    p_int = sub.add_parser("integrate", parents=[common_cfg], help="Preview (--dry-run) or apply harness integration (agy/hermes/codex)")
     p_int.add_argument("harness", help="Target harness: agy, hermes, codex, claude, dsh")
     p_int.add_argument("--apply", action="store_true", help="Write changes (auto-backs up original files)")
     p_int.set_defaults(func=_cmd_integrate)
 
-    p_rev = sub.add_parser("revert", help="Revert the latest backup for a harness integration")
+    p_rev = sub.add_parser("revert", parents=[common_cfg], help="Revert the latest backup for a harness integration")
     p_rev.add_argument("harness", help="Target harness: agy, hermes, codex")
     p_rev.set_defaults(func=_cmd_revert)
 
-    p_run = sub.add_parser("run", help="Zero-invasion launcher: ensure proxy is ready and run harness")
+    p_run = sub.add_parser("run", parents=[common_cfg], help="Zero-invasion launcher: ensure proxy is ready and run harness")
     p_run.add_argument("harness", help="Harness command (codex, claude, hermes, dsh)")
     p_run.add_argument("--tier", default="long", help="Default virtual tier (default: long)")
     p_run.add_argument("--no-auto-start", action="store_true")
     p_run.add_argument("extra_args", nargs=argparse.REMAINDER)
     p_run.set_defaults(func=_cmd_run)
 
-    p_mcp = sub.add_parser("mcp", help="Run the stdio JSON-RPC 2.0 MCP server")
+    p_mcp = sub.add_parser("mcp", parents=[common_cfg], help="Run the stdio JSON-RPC 2.0 MCP server")
     p_mcp.set_defaults(func=_cmd_mcp)
 
-    p_ld = sub.add_parser("launchd", help="Print (or write) a macOS LaunchAgent plist")
+    p_ld = sub.add_parser("launchd", parents=[common_cfg], help="Print (or write) a macOS LaunchAgent plist")
     p_ld.add_argument("--write", action="store_true", help="Write plist to ~/Library/LaunchAgents/")
     p_ld.set_defaults(func=_cmd_launchd)
 

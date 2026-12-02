@@ -16,11 +16,18 @@ MAX_CATALOG_BYTES = 2 * 1024 * 1024
 MAX_CATALOG_MODELS = 2000
 MAX_RAW_COST = 1e12
 
-TASK_WEIGHTS: dict[str, tuple[float, float, float]] = {
-    "long": (0.55, 0.30, 0.15),
-    "fast": (0.40, 0.15, 0.45),
-    "boss": (0.35, 0.60, 0.05),
-    "general": (0.45, 0.35, 0.20),
+TASK_WEIGHTS: dict[str, tuple[float, float, float, float]] = {
+    # Legacy 4 tasks keep writing=0.00 for exact backward compatibility
+    "long": (0.55, 0.30, 0.15, 0.00),
+    "fast": (0.40, 0.15, 0.45, 0.00),
+    "boss": (0.35, 0.60, 0.05, 0.00),
+    "general": (0.45, 0.35, 0.20, 0.00),
+    # Role-aware tasks (weights sum strictly to 1.00)
+    "engineer": (0.50, 0.25, 0.15, 0.10),
+    "auditor": (0.30, 0.55, 0.05, 0.10),
+    "analyst": (0.35, 0.45, 0.10, 0.10),
+    "scribe": (0.10, 0.20, 0.20, 0.50),
+    "life": (0.15, 0.20, 0.35, 0.30),
 }
 
 TASK_INPUT_RATIO: dict[str, float] = {
@@ -28,8 +35,33 @@ TASK_INPUT_RATIO: dict[str, float] = {
     "fast": 0.65,
     "boss": 0.70,
     "general": 0.70,
+    "engineer": 0.80,
+    "auditor": 0.80,
+    "analyst": 0.75,
+    "scribe": 0.60,
+    "life": 0.60,
 }
 
+FAMILY_NAME_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+_GPT_COMPACT_RE = re.compile(r"^gpt\d+[a-z]?$")
+
+_FAMILY_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("claude", ("claude", "sonnet", "haiku", "opus")),
+    ("deepseek", ("deepseek",)),
+    ("glm", ("glm", "chatglm", "zhipu")),
+    ("gpt", ("gpt", "chatgpt", "codex")),
+    ("gemini", ("gemini", "gemma")),
+    ("qwen", ("qwen", "qwq")),
+    ("llama", ("llama",)),
+    ("doubao", ("doubao",)),
+    ("kimi", ("kimi", "moonshot")),
+    ("minimax", ("minimax",)),
+    ("mistral", ("mistral", "mixtral", "codestral")),
+    ("grok", ("grok",)),
+)
+_GPT_LEADING_TOKENS = frozenset({"o1", "o3", "o4"})
+
+_ECONOMY_TOKENS = frozenset({"economy", "eco", "budget", "cheap"})
 _LIGHTWEIGHT_TOKENS = frozenset({"mini", "flash", "lite", "nano", "small", "fast", "haiku"})
 _FRONTIER_TOKENS = frozenset({"opus", "max", "ultra", "o1", "o3", "r1", "thinking", "reasoner", "high"})
 _STANDARD_TOKENS = frozenset({"sonnet", "pro", "coder", "plus", "medium", "chat"})
@@ -42,16 +74,64 @@ def _is_finite_number(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
 
 
+def normalize_family_name(raw: Any) -> str:
+    if not isinstance(raw, str):
+        raise ValueError(f"family must be a string, got {type(raw).__name__}")
+    cleaned = raw.strip().lower()
+    if not FAMILY_NAME_RE.match(cleaned):
+        raise ValueError(f"Invalid family name '{raw}' (must match ^[a-z0-9_-]{{1,32}}$)")
+    return cleaned
+
+
+def infer_model_family(model_id: str) -> str:
+    """Deterministic left-to-right token & alphanumeric-boundary model family inference."""
+    if not isinstance(model_id, str):
+        return "unknown"
+    base = model_id.rsplit("/", 1)[-1].strip().lower()
+    tokens = [t for t in _TOKEN_SPLIT_RE.split(base) if t]
+    if not tokens:
+        return "unknown"
+    for idx, tok in enumerate(tokens):
+        if idx == 0 and tok in _GPT_LEADING_TOKENS:
+            return "gpt"
+        if _GPT_COMPACT_RE.match(tok):
+            return "gpt"
+        if idx < 2 and (tok == "seed" or (tok.startswith("seed") and tok[4:].isdigit())):
+            return "doubao"
+        for family, keywords in _FAMILY_KEYWORDS:
+            for kw in keywords:
+                if tok == kw or (tok.startswith(kw) and tok[len(kw):].isdigit()):
+                    return family
+    return "unknown"
+
+
 def heuristic_profile(canonical_model_id: str) -> ModelProfile:
     """Token-boundary heuristic (never substring `in`, so `gemini-2.5-pro` never matches `mini`)."""
     tokens = {t for t in _TOKEN_SPLIT_RE.split(canonical_model_id.lower()) if t}
-    # Precedence: lightweight > frontier > standard > unknown baseline
+    fam = infer_model_family(canonical_model_id)
+    # Precedence: economy > lightweight > frontier > standard > unknown baseline
+    if tokens & _ECONOMY_TOKENS:
+        return ModelProfile(
+            model_id=canonical_model_id,
+            coding=66.0,
+            reasoning=64.0,
+            speed=90.0,
+            writing=65.0,
+            family=fam,
+            max_context_tokens=None,
+            credit_multiplier=0.15,
+            input_price_per_mtok=0.3,
+            output_price_per_mtok=1.5,
+            source="heuristic",
+        )
     if tokens & _LIGHTWEIGHT_TOKENS:
         return ModelProfile(
             model_id=canonical_model_id,
             coding=70.0,
             reasoning=68.0,
             speed=92.0,
+            writing=69.0,
+            family=fam,
             max_context_tokens=None,
             credit_multiplier=0.3,
             input_price_per_mtok=0.6,
@@ -64,6 +144,8 @@ def heuristic_profile(canonical_model_id: str) -> ModelProfile:
             coding=93.0,
             reasoning=96.0,
             speed=52.0,
+            writing=90.0,
+            family=fam,
             max_context_tokens=None,
             credit_multiplier=3.5,
             input_price_per_mtok=12.0,
@@ -76,6 +158,8 @@ def heuristic_profile(canonical_model_id: str) -> ModelProfile:
             coding=86.0,
             reasoning=84.0,
             speed=78.0,
+            writing=84.0,
+            family=fam,
             max_context_tokens=None,
             credit_multiplier=1.0,
             input_price_per_mtok=3.0,
@@ -84,9 +168,11 @@ def heuristic_profile(canonical_model_id: str) -> ModelProfile:
         )
     return ModelProfile(
         model_id=canonical_model_id,
-        coding=72.0,
-        reasoning=72.0,
-        speed=72.0,
+        coding=80.0,
+        reasoning=78.0,
+        speed=76.0,
+        writing=78.0,
+        family=fam,
         max_context_tokens=None,
         credit_multiplier=1.0,
         input_price_per_mtok=3.0,
@@ -95,7 +181,12 @@ def heuristic_profile(canonical_model_id: str) -> ModelProfile:
     )
 
 
-def _validate_and_merge(base: ModelProfile, patch: dict[str, Any], source: str) -> ModelProfile:
+def _validate_and_merge(
+    base: ModelProfile,
+    patch: dict[str, Any],
+    source: str,
+    explicit_fields: set[str] | None = None,
+) -> ModelProfile:
     """Field-by-field validated merge from catalog or pool override."""
     if not isinstance(patch, dict):
         return base
@@ -113,11 +204,19 @@ def _validate_and_merge(base: ModelProfile, patch: dict[str, Any], source: str) 
             raise ValueError(f"{key}={fv} out of bounds [{lo}, {hi}]")
         return fv
 
-    for k in ("coding", "reasoning", "speed"):
+    for k in ("coding", "reasoning", "speed", "writing"):
         val = _num(k, 0.0, 100.0)
         if val is not None:
             setattr(out, k, val)
+            if explicit_fields is not None and source != "heuristic":
+                explicit_fields.add(k)
             touched = True
+
+    if "family" in patch and patch["family"] is not None:
+        out.family = normalize_family_name(patch["family"])
+        if explicit_fields is not None and source != "heuristic":
+            explicit_fields.add("family")
+        touched = True
 
     for k in ("credit_multiplier", "input_price_per_mtok", "output_price_per_mtok"):
         val = _num(k, 0.0, MAX_RAW_COST)
@@ -246,32 +345,40 @@ def resolve_model_profile(
 ) -> ModelProfile:
     """Four-tier merge: heuristic -> builtin_catalog -> user_catalog -> pool override."""
     prof = heuristic_profile(canonical_model_id)
+    explicit_fields: set[str] = set()
     key = canonical_model_id.lower()
 
     bi = builtin_catalog if builtin_catalog is not None else load_builtin_catalog()
     if key in bi:
-        prof = _validate_and_merge(prof, bi[key], "builtin_catalog")
+        prof = _validate_and_merge(prof, bi[key], "builtin_catalog", explicit_fields)
 
     if user_catalog and key in user_catalog:
-        prof = _validate_and_merge(prof, user_catalog[key], "user_catalog")
+        prof = _validate_and_merge(prof, user_catalog[key], "user_catalog", explicit_fields)
 
     if pool_overrides:
         ov = pool_overrides.get(canonical_model_id) or pool_overrides.get(key)
         if isinstance(ov, dict):
-            prof = _validate_and_merge(prof, ov, "override")
+            prof = _validate_and_merge(prof, ov, "override", explicit_fields)
 
     if pool_costs:
         if canonical_model_id in pool_costs:
-            prof = _validate_and_merge(prof, {"credit_multiplier": pool_costs[canonical_model_id]}, "override")
+            prof = _validate_and_merge(
+                prof, {"credit_multiplier": pool_costs[canonical_model_id]}, "override", explicit_fields
+            )
         elif key in pool_costs:
-            prof = _validate_and_merge(prof, {"credit_multiplier": pool_costs[key]}, "override")
+            prof = _validate_and_merge(
+                prof, {"credit_multiplier": pool_costs[key]}, "override", explicit_fields
+            )
+
+    if "writing" not in explicit_fields and ("coding" in explicit_fields or "reasoning" in explicit_fields):
+        prof.writing = round(0.5 * prof.coding + 0.5 * prof.reasoning, 2)
 
     return prof
 
 
 def compute_task_quality(profile: ModelProfile, task: str = "general") -> float:
-    w_c, w_r, w_s = TASK_WEIGHTS.get(task, TASK_WEIGHTS["general"])
-    q = w_c * profile.coding + w_r * profile.reasoning + w_s * profile.speed
+    w_c, w_r, w_s, w_w = TASK_WEIGHTS.get(task, TASK_WEIGHTS["general"])
+    q = w_c * profile.coding + w_r * profile.reasoning + w_s * profile.speed + w_w * profile.writing
     return max(0.0, min(100.0, q))
 
 

@@ -53,6 +53,7 @@ class OpenCodeGoProbe(QuotaProbe):
                     used_percent=used_pct,
                     resets_at=resets_at,
                     window_seconds=5.0 * 3600.0,
+                    reset_mode="fixed" if resets_at else "rolling_idle",
                 )
             elif "week" in label:
                 windows["weekly"] = WindowQuota(
@@ -60,6 +61,7 @@ class OpenCodeGoProbe(QuotaProbe):
                     used_percent=used_pct,
                     resets_at=resets_at,
                     window_seconds=7.0 * 86400.0,
+                    reset_mode="fixed" if resets_at else "unknown",
                 )
             elif "month" in label:
                 windows["monthly"] = WindowQuota(
@@ -67,6 +69,7 @@ class OpenCodeGoProbe(QuotaProbe):
                     used_percent=used_pct,
                     resets_at=resets_at,
                     window_seconds=30.0 * 86400.0,
+                    reset_mode="fixed" if resets_at else "unknown",
                 )
 
         return QuotaSnapshot(

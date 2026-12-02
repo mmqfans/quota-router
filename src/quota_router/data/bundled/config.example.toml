@@ -1,0 +1,161 @@
+# quota-router example configuration (TOML - zero external dependencies)
+# Copy to ~/.config/quota-router/config.toml (or run `qrouter init`) and customize.
+# Never put plaintext API keys here; reference env vars, env_file, or commands instead.
+
+[server]
+host = "127.0.0.1"
+port = 41580
+# Required only if host is not loopback (127.0.0.1 / ::1 / localhost)
+# auth_token_env = "QROUTER_AUTH_TOKEN"
+request_timeout_seconds = 600
+max_failover_attempts = 3
+probe_interval_seconds = 180
+timezone = "UTC"
+# Optional: defaults to ~/.local/share/quota-router/state.db
+# state_db = "~/.local/share/quota-router/state.db"
+# Optional: defaults to ~/.local/share/quota-router/audit.jsonl
+# audit_log = "~/.local/share/quota-router/audit.jsonl"
+
+[pacing]
+# EWMA smoothing factor (0.0 - 1.0) for recent burn-rate tracking
+ewma_alpha = 0.35
+# Minutes ahead to predict quota exhaustion; pools predicted to hit wall are penalized
+wall_horizon_minutes = 20.0
+# Default safety cutoffs (can be overridden per pool)
+default_5h_cutoff_pct = 80.0
+default_weekly_cutoff_pct = 88.0
+default_monthly_cutoff_pct = 90.0
+# Sticky session TTL in seconds for sticky tiers (e.g., long sessions)
+session_ttl_seconds = 7200
+# Default cooldown when an upstream returns 429 without Retry-After
+default_cooldown_seconds = 90
+
+# Optional error code normalizations (e.g., provider-specific context overflow codes)
+[[error_normalizations]]
+match_status = 400
+match_substring = "context_overflow_vendor_code"
+rewrite_code = "context_length_exceeded"
+rewrite_message = "Context length exceeded (normalized from upstream error)"
+
+# ---------------------------------------------------------------------------
+# Pools: each pool represents one subscription plan or API credit bucket.
+# Replace placeholder names, URLs, and env vars with your own providers.
+# ---------------------------------------------------------------------------
+
+[pools.provider_a]
+display_name = "Provider A (CLI Quota Probe)"
+probe = "opencode_go"
+protocols = ["chat_completions", "responses"]
+base_url = "https://api.provider-a.example/v1"
+auth_header = "Authorization"
+auth_prefix = "Bearer "
+[pools.provider_a.credential]
+env = "PROVIDER_A_API_KEY"
+# Optional fallback file if env var is not exported in shell
+# env_file = "~/.config/quota-router/keys.env"
+[pools.provider_a.models]
+"model-fast" = "vendor-a/model-fast"
+"model-strong" = "vendor-a/model-strong"
+[pools.provider_a.peak_pricing]
+days = [1, 2, 3, 4, 5]
+windows = ["09:00-12:00", "14:00-18:00"]
+multiplier = 2.0
+models = ["model-fast"]
+
+[pools.provider_b]
+display_name = "Provider B (HTTP Billing Probe)"
+probe = "commandcode"
+protocols = ["chat_completions", "messages"]
+base_url = "https://api.provider-b.example/v1"
+auth_header = "Authorization"
+auth_prefix = "Bearer "
+monthly_cap = 100.0
+five_hour_cap = 20.0
+weekly_cap = 50.0
+[pools.provider_b.credential]
+env = "PROVIDER_B_API_KEY"
+[pools.provider_b.models]
+"model-fast" = "vendor-b/model-fast"
+"model-mini" = "vendor-b/model-mini"
+"model-strong" = "vendor-b/model-strong"
+
+[pools.provider_c]
+display_name = "Provider C (Expiring Plan Probe)"
+probe = "volcengine_ark"
+protocols = ["chat_completions"]
+base_url = "https://api.provider-c.example/v1"
+auth_header = "Authorization"
+auth_prefix = "Bearer "
+# Optional plan expiry date (ISO-8601); pacing naturally prioritizes expiring plans
+# expires_at = "2099-12-31T23:59:59+00:00"
+[pools.provider_c.credential]
+env = "PROVIDER_C_API_KEY"
+[pools.provider_c.models]
+"model-fast" = "vendor-c/model-fast"
+
+[pools.provider_d]
+display_name = "Provider D (Local Metering Pool)"
+probe = "metering"
+protocols = ["responses", "chat_completions"]
+base_url = "https://api.provider-d.example/v1"
+auth_header = "Authorization"
+auth_prefix = "Bearer "
+# Metering-only pool: soft budgets used for local pacing + 429 cooldowns
+five_hour_token_budget = 5000000
+weekly_token_budget = 30000000
+[pools.provider_d.credential]
+env = "PROVIDER_D_API_KEY"
+[pools.provider_d.models]
+"model-strong" = "vendor-d/model-strong"
+
+[pools.closed_pool]
+display_name = "Closed Subscription Pool (Control Plane Only)"
+probe = "manual"
+# Closed pool: orchestrated via MCP / Skill control plane, not HTTP proxy
+protocols = []
+control_plane_only = true
+dispatch_hint = "Use for heavy multi-file tasks or desktop/MCP workflows via your closed client."
+[pools.closed_pool.models]
+"closed-pro" = "closed-pro"
+
+# ---------------------------------------------------------------------------
+# Tiers: task-level capability boundaries with tiered pacing & stickiness.
+# Clients request virtual model names like `auto:long`, `auto:fast`, `auto:boss`,
+# or `auto` (auto-classified by request size/heuristics).
+# ---------------------------------------------------------------------------
+
+[tiers.long]
+description = "Long-context multi-turn coding, debugging, and iterative test loops"
+sticky = true
+candidates = [
+  { pool = "provider_c", model = "model-fast", priority = 10 },
+  { pool = "provider_a", model = "model-fast", priority = 10 },
+  { pool = "provider_b", model = "model-fast", priority = 8 },
+]
+
+[tiers.fast]
+description = "Short-context single-shot edits, scripts, and unit tests"
+sticky = false
+candidates = [
+  { pool = "provider_b", model = "model-mini", priority = 12 },
+  { pool = "provider_c", model = "model-fast", priority = 10 },
+  { pool = "provider_a", model = "model-fast", priority = 9 },
+]
+
+[tiers.boss]
+description = "Complex architecture, deep cross-family review, and hard bug escalation"
+sticky = false
+candidates = [
+  { pool = "provider_a", model = "model-strong", priority = 12 },
+  { pool = "provider_d", model = "model-strong", priority = 10 },
+  { pool = "provider_b", model = "model-strong", priority = 6, max_monthly_pct = 75.0 },
+]
+
+[tiers.heavy_package]
+description = "Control-plane tier for heavy multi-file packages (includes closed pools)"
+sticky = true
+candidates = [
+  { pool = "closed_pool", model = "closed-pro", priority = 12 },
+  { pool = "provider_a", model = "model-strong", priority = 10 },
+  { pool = "provider_d", model = "model-strong", priority = 8 },
+]

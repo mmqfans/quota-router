@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from quota_router import __version__
+from quota_router.catalog import load_builtin_catalog, load_user_catalog, resolve_model_profile
 from quota_router.config import PoolConfig, RouterConfig, is_loopback_host
 from quota_router.config_writer import (
     apply_pool_delete,
@@ -34,7 +35,7 @@ from quota_router.models import (
     reject_non_finite_constant,
     utc_now_iso,
 )
-from quota_router.pacing import PacingRouter, derive_session_id
+from quota_router.pacing import PacingRouter, derive_session_id, resolve_tier_preview_protocol
 from quota_router.probes import create_default_registry
 from quota_router.probes.base import ProbeScheduler
 from quota_router.probes.manual import calibrate_manual_pool
@@ -236,13 +237,65 @@ class QuotaProxyServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         snaps = self.store.get_all_snapshots()
         pools_out: dict[str, Any] = {}
         recs = self.router.recommend_all_pools(task="general", now_utc=now_u)
+        builtin_cat = load_builtin_catalog()
+        user_cat, _ = load_user_catalog()
         for pool_id, pool in self.config.pools.items():
             snap = snaps.get(pool_id)
             secret, cred_src = resolve_credential(pool.credential)
             rec = recs.get(pool_id)
+            active_model = str(pool.options.get("active_model") or "").strip()
+            if active_model and pool.supports_model(active_model):
+                active_model = pool.resolve_canonical_model(active_model)
+            else:
+                active_model = ""
+                for tier in self.config.tiers.values():
+                    for cand in tier.candidates:
+                        if cand.pool == pool_id and cand.model and pool.supports_model(cand.model):
+                            active_model = pool.resolve_canonical_model(cand.model)
+                            break
+                    if active_model:
+                        break
+                if not active_model and pool.models:
+                    active_model = next(iter(pool.models.keys()))
+            is_payg = (pool.probe == "metering") and (not pool.control_plane_only)
+            pool_kind = "payg_api" if is_payg else "quota_plan"
+            api_usage: dict[str, Any] | None = None
+            if is_payg:
+                u24 = self.store.get_window_token_usage(pool_id, 86400.0)
+                u30 = self.store.get_window_token_usage(pool_id, 30.0 * 86400.0)
+                ref_model = active_model or (next(iter(pool.models.keys())) if pool.models else "default-model")
+                prof = resolve_model_profile(
+                    ref_model,
+                    pool_overrides=pool.model_overrides,
+                    pool_costs=pool.model_costs,
+                    user_catalog=user_cat,
+                    builtin_catalog=builtin_cat,
+                )
+                in_rate = float(prof.input_price_per_mtok)
+                out_rate = float(prof.output_price_per_mtok)
+                cost_24h = (u24["prompt_tokens"] * in_rate + u24["completion_tokens"] * out_rate) / 1_000_000.0
+                cost_30d = (u30["prompt_tokens"] * in_rate + u30["completion_tokens"] * out_rate) / 1_000_000.0
+                snap_meta = (snap.metadata if snap else {}) or {}
+                api_usage = {
+                    "requests_24h": u24["requests"],
+                    "prompt_tokens_24h": u24["prompt_tokens"],
+                    "completion_tokens_24h": u24["completion_tokens"],
+                    "total_tokens_24h": u24["total_tokens"],
+                    "est_cost_usd_24h": round(cost_24h, 4),
+                    "requests_30d": u30["requests"],
+                    "prompt_tokens_30d": u30["prompt_tokens"],
+                    "completion_tokens_30d": u30["completion_tokens"],
+                    "total_tokens_30d": u30["total_tokens"],
+                    "est_cost_usd_30d": round(cost_30d, 4),
+                    "unit_input_per_mtok": round(in_rate, 4),
+                    "unit_output_per_mtok": round(out_rate, 4),
+                    "balance": snap_meta.get("balance"),
+                    "balance_error": snap_meta.get("balance_error"),
+                }
             pools_out[pool_id] = {
                 "display_name": pool.display_name,
                 "probe": pool.probe,
+                "pool_kind": pool_kind,
                 "protocols": pool.protocols,
                 "base_url": pool.base_url,
                 "control_plane_only": pool.control_plane_only,
@@ -252,20 +305,41 @@ class QuotaProxyServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
                 "credential_ready": True if pool.control_plane_only else bool(secret),
                 "credential_hint": "control-plane" if pool.control_plane_only else f"{mask_secret(secret)} ({cred_src})",
                 "models": pool.models,
+                "active_model": active_model or None,
+                "api_usage": api_usage,
                 "burn_rate_5h_pct_per_hour": round(self.store.get_burn_rate(pool_id, "five_hour"), 3),
                 "snapshot": snap.to_dict() if snap else None,
                 "model_recommendation": rec.to_dict() if rec else None,
             }
 
         tier_recs: dict[str, Any] = {}
-        for tname in self.config.tiers:
+        for tname, tier_cfg in self.config.tiers.items():
+            sim_proto = resolve_tier_preview_protocol(tier_cfg, self.config.pools)
             dec = self.router.route(
                 f"auto:{tname}",
-                protocol="chat_completions",
+                protocol=sim_proto,
                 include_control_plane=True,
                 now_utc=now_u,
             )
-            tier_recs[tname] = dec.to_dict()
+            dec_dict = dec.to_dict()
+            sel_fam = dec.selected.family if dec.selected else None
+            avoided = list(dec.avoided_families)
+            if not tier_cfg.avoid_same_family_as:
+                cf_status = "none"
+            elif dec.error_code == "cross_family_exhausted":
+                cf_status = "exhausted"
+            elif not avoided:
+                cf_status = "no_peer_active"
+            elif sel_fam and sel_fam in avoided:
+                cf_status = "fallback_same_family"
+            else:
+                cf_status = "avoided"
+            dec_dict["simulated_protocol"] = sim_proto
+            dec_dict["task"] = tier_cfg.task
+            dec_dict["avoid_same_family_as"] = list(tier_cfg.avoid_same_family_as)
+            dec_dict["selected_family"] = sel_fam
+            dec_dict["cross_family_status"] = cf_status
+            tier_recs[tname] = dec_dict
 
         return {
             "service": "quota-router",
@@ -413,6 +487,29 @@ class QuotaProxyHandler(http.server.BaseHTTPRequestHandler):
         except Exception as exc:
             self._send_json(400, {"error": {"type": "invalid_request_error", "message": f"Invalid JSON: {exc}"}})
             return None
+
+    def _drain_request_body(self) -> None:
+        """Consume bounded request body bytes on keep-alive POST endpoints that ignore payloads."""
+        if self.headers.get("Transfer-Encoding"):
+            self.close_connection = True
+            return
+        raw_len = self.headers.get("Content-Length")
+        if not raw_len:
+            return
+        try:
+            length = int(raw_len.strip())
+        except ValueError:
+            self.close_connection = True
+            return
+        if length <= 0:
+            return
+        if length > self.srv.config.server.max_body_bytes:
+            self.close_connection = True
+            return
+        try:
+            self.rfile.read(length)
+        except OSError:
+            self.close_connection = True
 
     def _send_json(self, status: int, payload: dict[str, Any], extra_headers: dict[str, str] | None = None) -> None:
         try:
@@ -651,10 +748,53 @@ class QuotaProxyHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "state": rec})
             return True
 
+        if path.startswith("/_api/pools/") and path.endswith("/switch-model"):
+            if not self._check_strict_csrf(require_json=True):
+                return True
+            pool_id = urllib.parse.unquote(path[len("/_api/pools/") : -len("/switch-model")]).strip("/")
+            pool = self.srv.config.pools.get(pool_id)
+            if pool is None:
+                self._send_json(404, {"error": {"type": "not_found", "message": f"Unknown pool: {pool_id}"}})
+                return True
+            body_obj = self._read_json_body()
+            if body_obj is None:
+                return True
+            model = str(body_obj.get("model") or "").strip()
+            if not model or len(model) > 256 or not pool.supports_model(model):
+                self._send_json(
+                    400,
+                    {"error": {"type": "invalid_request_error", "message": f"Invalid model '{model}' for pool '{pool_id}'"}},
+                )
+                return True
+            canon = pool.resolve_canonical_model(model)
+            pool.options["active_model"] = canon
+            updated_tiers: list[str] = []
+            for tname, tier in self.srv.config.tiers.items():
+                changed = False
+                for cand in tier.candidates:
+                    if cand.pool == pool_id and cand.model != canon:
+                        cand.model = canon
+                        changed = True
+                if changed:
+                    updated_tiers.append(tname)
+            saved_path = write_config_toml(self.srv.config)
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "pool_id": pool_id,
+                    "active_model": canon,
+                    "updated_tiers": updated_tiers,
+                    "config_saved": str(saved_path) if saved_path else None,
+                },
+            )
+            return True
+
         if not self._check_same_origin():
             return True
 
         if path == "/_api/refresh":
+            self._drain_request_body()
             snaps = self.srv.scheduler.refresh_all()
             self._send_json(200, {"ok": True, "refreshed": list(snaps.keys())})
             return True
@@ -703,6 +843,7 @@ class QuotaProxyHandler(http.server.BaseHTTPRequestHandler):
             return True
 
         if path.startswith("/_api/pools/") and path.endswith("/refresh"):
+            self._drain_request_body()
             pool_id = urllib.parse.unquote(path[len("/_api/pools/") : -len("/refresh")]).strip("/")
             pool = self.srv.config.pools.get(pool_id)
             if pool is None:
@@ -779,16 +920,18 @@ class QuotaProxyHandler(http.server.BaseHTTPRequestHandler):
         eligible = [c for c in decision.ranked_candidates if c.eligible]
         if not eligible:
             retry_after = decision.retry_after_seconds or self.srv.config.pacing.default_cooldown_seconds
+            err_payload: dict[str, Any] = {
+                "type": "quota_exhausted",
+                "message": f"No eligible pool available for model='{requested_model}' (tier='{decision.resolved_tier}', protocol='{protocol}')",
+                "tier": decision.resolved_tier,
+                "candidates": [c.to_dict() for c in decision.ranked_candidates],
+            }
+            if decision.error_code == "cross_family_exhausted":
+                err_payload["code"] = "cross_family_exhausted"
+                err_payload["avoided_families"] = list(decision.avoided_families)
             self._send_json(
                 503,
-                {
-                    "error": {
-                        "type": "quota_exhausted",
-                        "message": f"No eligible pool available for model='{requested_model}' (tier='{decision.resolved_tier}', protocol='{protocol}')",
-                        "tier": decision.resolved_tier,
-                        "candidates": [c.to_dict() for c in decision.ranked_candidates],
-                    }
-                },
+                {"error": err_payload},
                 extra_headers={"Retry-After": str(retry_after)},
             )
             return
@@ -799,46 +942,54 @@ class QuotaProxyHandler(http.server.BaseHTTPRequestHandler):
         last_content_type = "application/json"
         last_retry_after: str | None = None
 
-        for attempt_idx, cand in enumerate(eligible[:max_attempts]):
-            pool = self.srv.config.pools[cand.pool_id]
-            start_t = time.monotonic()
-            ok, committed, status_code, resp_body, resp_ct, resp_headers, err_msg = self._forward_candidate(
-                pool=pool,
-                cand=cand,
-                protocol=protocol,
-                upstream_suffix=upstream_suffix,
-                body_obj=body_obj,
-                req_headers=req_headers,
-                failover_count=attempt_idx,
-                session_id=session_id,
-                start_t=start_t,
-            )
-            if committed:
+        fam_token = self.srv.router.begin_tier_family(decision.resolved_tier, eligible[0].family)
+        try:
+            for attempt_idx, cand in enumerate(eligible[:max_attempts]):
+                if attempt_idx > 0:
+                    self.srv.router.update_tier_family(decision.resolved_tier, fam_token, cand.family)
+                pool = self.srv.config.pools[cand.pool_id]
+                start_t = time.monotonic()
+                ok, committed, status_code, resp_body, resp_ct, resp_headers, err_msg = self._forward_candidate(
+                    pool=pool,
+                    cand=cand,
+                    protocol=protocol,
+                    upstream_suffix=upstream_suffix,
+                    body_obj=body_obj,
+                    req_headers=req_headers,
+                    failover_count=attempt_idx,
+                    session_id=session_id,
+                    start_t=start_t,
+                )
+                if committed:
+                    self.srv.router.confirm_tier_family(decision.resolved_tier, fam_token, cand.family)
+                    return
+
+                last_status = status_code
+                last_body = resp_body
+                last_content_type = resp_ct
+                if resp_headers.get("retry-after"):
+                    last_retry_after = resp_headers["retry-after"]
+
+                if status_code in RETRYABLE_STATUSES or not ok:
+                    cooldown_s = parse_retry_after(resp_headers, self.srv.config.pacing.default_cooldown_seconds)
+                    self.srv.store.set_cooldown(
+                        pool.pool_id,
+                        cand.model,
+                        cooldown_s,
+                        f"http_{status_code}:{err_msg or 'retryable'}",
+                    )
+                    continue
+
+                norm_status, norm_body, changed = apply_error_normalization(self.srv.config, status_code, resp_body)
+                out_ct = "application/json; charset=utf-8" if changed else resp_ct
+                self._write_raw_response(norm_status, norm_body, out_ct, pool_id=pool.pool_id, upstream_model=cand.upstream_model)
                 return
 
-            last_status = status_code
-            last_body = resp_body
-            last_content_type = resp_ct
-            if resp_headers.get("retry-after"):
-                last_retry_after = resp_headers["retry-after"]
-
-            if status_code in RETRYABLE_STATUSES or not ok:
-                cooldown_s = parse_retry_after(resp_headers, self.srv.config.pacing.default_cooldown_seconds)
-                self.srv.store.set_cooldown(
-                    pool.pool_id,
-                    cand.model,
-                    cooldown_s,
-                    f"http_{status_code}:{err_msg or 'retryable'}",
-                )
-                continue
-
-            norm_status, norm_body, changed = apply_error_normalization(self.srv.config, status_code, resp_body)
-            out_ct = "application/json; charset=utf-8" if changed else resp_ct
-            self._write_raw_response(norm_status, norm_body, out_ct, pool_id=pool.pool_id, upstream_model=cand.upstream_model)
-            return
-
-        extra = {"Retry-After": last_retry_after} if last_retry_after else None
-        self._write_raw_response(last_status, last_body, last_content_type, extra_headers=extra)
+            extra = {"Retry-After": last_retry_after} if last_retry_after else None
+            self._write_raw_response(last_status, last_body, last_content_type, extra_headers=extra)
+        finally:
+            # Idempotent cleanup: removes in_flight token on failure/disconnect without ever overwriting confirmed
+            self.srv.router.rollback_tier_family(decision.resolved_tier, fam_token)
 
     def _forward_candidate(
         self,

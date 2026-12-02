@@ -104,6 +104,15 @@ class WindowQuota:
     window_seconds: float | None = None  # Duration of window for pacing math
     exceeded: bool = False
     stale: bool = False
+    reset_mode: str = "unknown"  # "fixed" | "rolling_idle" | "unknown"
+
+    def __post_init__(self) -> None:
+        mode = str(self.reset_mode or "unknown").strip().lower()
+        if mode not in ("fixed", "rolling_idle", "unknown"):
+            mode = "unknown"
+        if self.resets_at and mode == "unknown":
+            mode = "fixed"
+        self.reset_mode = mode
 
     @property
     def remaining_percent(self) -> float:
@@ -120,10 +129,14 @@ class WindowQuota:
             "window_seconds": self.window_seconds,
             "exceeded": self.exceeded,
             "stale": self.stale,
+            "reset_mode": self.reset_mode,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> WindowQuota:
+        raw_mode = data.get("reset_mode")
+        if raw_mode is None:
+            raw_mode = "fixed" if data.get("resets_at") else "unknown"
         return cls(
             name=str(data.get("name", "five_hour")),
             used_percent=float(data.get("used_percent", 0.0)),
@@ -133,6 +146,7 @@ class WindowQuota:
             window_seconds=float(data["window_seconds"]) if data.get("window_seconds") is not None else None,
             exceeded=bool(data.get("exceeded", False)),
             stale=bool(data.get("stale", False)),
+            reset_mode=str(raw_mode),
         )
 
 
@@ -202,6 +216,7 @@ class CandidateScore:
     sticky_hit: bool = False
     control_plane_only: bool = False
     cooldown_remaining_seconds: float = 0.0
+    family: str = "unknown"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -221,6 +236,7 @@ class CandidateScore:
             "sticky_hit": self.sticky_hit,
             "control_plane_only": self.control_plane_only,
             "cooldown_remaining_seconds": round(self.cooldown_remaining_seconds, 1),
+            "family": self.family,
         }
 
 
@@ -236,9 +252,11 @@ class RouteDecision:
     ranked_candidates: list[CandidateScore] = field(default_factory=list)
     override_used: bool = False
     retry_after_seconds: int | None = None
+    error_code: str | None = None
+    avoided_families: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "requested_model": self.requested_model,
             "resolved_tier": self.resolved_tier,
             "protocol": self.protocol,
@@ -248,16 +266,23 @@ class RouteDecision:
             "override_used": self.override_used,
             "retry_after_seconds": self.retry_after_seconds,
         }
+        if self.error_code is not None:
+            out["error_code"] = self.error_code
+        if self.avoided_families:
+            out["avoided_families"] = list(self.avoided_families)
+        return out
 
 
 @dataclass
 class ModelProfile:
-    """Capability, context capacity, and reference cost profile for a canonical model."""
+    """Capability, context capacity, family, and reference cost profile for a canonical model."""
 
     model_id: str
     coding: float = 72.0
     reasoning: float = 72.0
     speed: float = 72.0
+    writing: float = 75.0
+    family: str = "unknown"
     max_context_tokens: int | None = None
     credit_multiplier: float = 1.0
     input_price_per_mtok: float = 3.0
@@ -276,6 +301,8 @@ class ModelProfile:
             "coding": round(self.coding, 2),
             "reasoning": round(self.reasoning, 2),
             "speed": round(self.speed, 2),
+            "writing": round(self.writing, 2),
+            "family": self.family,
             "max_context_tokens": self.max_context_tokens,
             "credit_multiplier": round(self.credit_multiplier, 4),
             "input_price_per_mtok": round(self.input_price_per_mtok, 4),

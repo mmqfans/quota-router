@@ -259,6 +259,51 @@ class TestAuditProxyProtocol(unittest.TestCase):
             pid_file.write_text("-1\n", encoding="utf-8")
             self.assertIsNone(daemon.read_pid(pid_file))
 
+    def test_keep_alive_post_refresh_drains_body_before_next_get(self) -> None:
+        import http.client
+        import threading
+        from quota_router.proxy import QuotaProxyServer
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "keepalive.db"
+            cfg = load_config_from_dict(
+                {
+                    "server": {"host": "127.0.0.1", "port": 0, "state_db": str(db_path)},
+                    "pools": {"m1": {"control_plane_only": True, "probe": "manual"}},
+                }
+            )
+            store = StateStore(str(db_path))
+            router = PacingRouter(cfg, store)
+            srv = QuotaProxyServer(cfg, store, router)
+            host, port = srv.server_address
+            cfg.server.port = port
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            conn = http.client.HTTPConnection(host, port, timeout=5)
+            try:
+                conn.request(
+                    "POST",
+                    "/_api/refresh",
+                    body=b"{}",
+                    headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"},
+                )
+                r1 = conn.getresponse()
+                b1 = r1.read()
+                self.assertEqual(r1.status, 200)
+                self.assertTrue(json.loads(b1.decode("utf-8"))["ok"])
+
+                # Reusing the same keep-alive connection must NOT fail with HTTP 501 ('{}GET')
+                conn.request("GET", "/_status")
+                r2 = conn.getresponse()
+                b2 = r2.read()
+                self.assertEqual(r2.status, 200)
+                self.assertIn("pools", json.loads(b2.decode("utf-8")))
+            finally:
+                conn.close()
+                srv.shutdown()
+                srv.server_close()
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

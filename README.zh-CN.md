@@ -23,19 +23,31 @@
    - 长会话档位（`auto:long`）默认保持会话粘性，避免中途乱切击穿 Prompt Cache；短单发档位（`auto:fast`）按请求实时均衡。
 4. **把无法走代理的封闭 OAuth / App 套餐也纳入统一调度**
    - 封闭客户端或 OAuth 订阅可以作为控制面池录入，在网页控制台一键校准已用比例或标记限流冷却，AI 调度时一并纳入决策。
-5. **根据实时消耗速率，自动推荐池内最合适的模型**
-   - 综合多窗口燃速、三维模型能力（`coding` / `reasoning` / `speed`）与池内单位一致的相对成本，基于严格 Pareto 前沿为新会话推荐最优模型；对已有长上下文的活跃会话，提供兼顾 Prompt Cache 重建成本的闭式 `StayCost` vs. `SwitchCost` 切换建议。
-   - 网页控制台内置**模型偏好滑块**（`-1.0` 省额度 ～ `+1.0` 优先质量），实时同步至 Proxy / CLI / MCP，且绝不覆盖硬限流或撞墙保护。
-6. **让任意 AI 助手直接感知额度与模型建议（MCP + 斜杠命令）**
+5. **根据实时消耗速率推荐池内最优模型，支持一键切换**
+   - 综合多窗口燃速、四维模型能力（`coding` / `reasoning` / `speed` / `writing`）与池内单位一致的相对成本，基于严格 Pareto 前沿为新会话推荐最优模型；对已有长上下文的活跃会话，提供兼顾 Prompt Cache 重建成本的闭式 `StayCost` vs. `SwitchCost` 切换建议。
+   - 在每个套餐池卡片上直接对比**当前模型 vs. 推荐模型**并一键切换，同时提供**模型偏好滑块**（`-1.0` 省额度 ～ `+1.0` 优先质量），绝不覆盖硬限流或撞墙保护。
+6. **角色感知多档位路由与跨家族审阅（Cross-Family Review）**
+   - 支持为不同角色（`engineer` / `auditor` / `analyst` / `scribe` / `life`）匹配最合适的模型家族与套餐池；审阅档位可配置 `avoid_same_family_as`，自动避开开发档位当前使用的模型家族，避免同家族模型「自己审自己」的盲区。
+7. **单窗口重置时间倒计时与按量计费 API 卡片统一纳管**
+   - 订阅套餐的 5 小时 / 周 / 月进度条旁实时展示**精确重置时间与倒计时**；按量付费（Pay-As-You-Go）API 独立分区展示实时账户余额、单价费率与 24h / 30d 美元消费估算。
+8. **让任意 AI 助手直接感知额度与模型建议（MCP + 斜杠命令）**
    - 通过内置 MCP 服务，AI 助手可以在派发任务前主动查额度（`get_quota_status`）、选最优池（`recommend_route`）、查询单池模型推荐（`recommend_pool_models`）、确认模型切换（`ack_model_switch`）、上报限流校准（`report_pool_event`），并直接给出可点击的控制台入口（`get_console_url`）。
 
 ## 核心功能一览
 
-### 交互式本地控制台 & 零术语向导
+### 暗色遥测控制台、窗口重置倒计时与一键切模型
 - **多种一键打开方式**：Hermes 桌面端侧边栏 / 底部状态栏绿点 / Plugins 设置页内直接点击，或终端运行 `qrouter ui`，或在聊天框输入 `/quota-console`。
-- **本机已有配置一键扫描**：自动读取本机常见工具已配置的接口信息与环境变量名（绝不读取或回显明文 Key），点一下就能导入。
-- **自动端点与协议探测**：输入接口地址后自动尝试拉取模型列表并推断 OpenAI / Anthropic 协议及推荐探针模式，无需理解底层术语。
+- **每窗口重置时间与倒计时**：5 小时 / 周 / 月每条进度条旁实时展示重置时刻与剩余倒计时，内置服务端 `now_utc` 时钟偏移校准、日历合法性校验、`fixed` / `rolling_idle` / `unknown` 语义兜底、本地时区悬停提示，以及 `visibilitychange` 后台页面降频轮询。
+- **按量付费 API 专属卡片**：将 Pay-As-You-Go API 与订阅套餐清晰分区，直观展示输入/输出 Token 单价、实时账户余额（如 DeepSeek `/user/balance`）、24h / 30d 美元消费估算与池内模型直选。
+- **一键切换推荐模型**：每张套餐池卡片采用双行**当前模型 vs. 推荐模型**对比布局，点击即可通过严格同源 CSRF 保护的 `POST /_api/pools/<id>/switch-model` 完成切换，并支持展开查看透明 Pareto 候选表。
+- **本机配置与 `.env` 变量名一键扫描**：只读扫描本机常见工具配置与 `.env` 环境变量名（绝不回显明文 Key），并自动探测 `/models` 推断 OpenAI / Anthropic 协议与探针模式。
 - **实时校准与热管理**：在页面内直接刷新探针、校准 5h/周/月已用比例、标记临时限流、增删套餐池，改动即时生效无需重启。
+
+### 角色感知多档位路由与跨家族审阅（Cross-Family Review）
+- **四维能力画像与 12 大家族自动识别**：模型目录扩展至四维能力（`coding` / `reasoning` / `speed` / `writing`），完整覆盖传统任务（`long` / `fast` / `boss` / `general`）与 5 类角色任务（`engineer` / `auditor` / `analyst` / `scribe` / `life`），自动识别 12 个主流模型家族（`claude`、`gpt`、`gemini`、`glm`、`minimax`、`kimi`、`deepseek`、`qwen`、`doubao`、`llama`、`mistral`、`grok`）。
+- **按需开启的无偏跨池融合打分**：档位可配置 `role_score_weight`，将多窗口额度健康度与角色适配度平滑融合，在额度充裕时保持跨池零价格偏置。
+- **并发安全的跨家族审阅机制**：通过 `avoid_same_family_as`（搭配 `family_conflict_penalty` 软惩罚或 `strict_cross_family = true` 严格互斥）让审阅档位自动避开开发档位当前使用的模型家族；基于原子 CAS 状态机同时支持**跨协议隔离**与**同协议自动避让**，严格模式下无可用异家族池时返回明确的 `503 cross_family_exhausted`。
+- **多协议 `/_status` 实时预览**：控制台与 `/_status` 中的档位卡片直观展示角色徽章、跨家族约束与按 `preferred_protocol` 计算的实时主选池。
 
 ### 多 Harness 原生插件体验
 - **Hermes（桌面端 + CLI）**：内置 `plugin.yaml`、`__init__.py`、`desktop/plugin.js` 统一插件——在 Hermes 桌面端直接增加**左侧边栏入口**、**应用内嵌控制台页面**、**底部状态栏实时绿点**、**Settings ▸ Plugins 快捷按钮**、`⌘K` 命令面板入口，以及 `/quota-console`、`/quota-status` 对话命令。
@@ -81,7 +93,7 @@ qrouter ui
 | **Gemini CLI / Antigravity** | `gemini extensions install https://github.com/mmqfans/quota-router` 或 `qrouter integrate agy --apply` | 自动注册 MCP、`AGENTS.md` 上下文、`/quota-console` `/quota-status` `/quota-route` 命令、Skill |
 | **OpenCode** | 使用仓库内 `opencode.json` / `.mcp.json` 或执行 `qrouter run opencode` | 本地 MCP 控制面 + 通用 Skill |
 | **Codex / Claude Code** | 零侵入试用 `qrouter run codex --tier long` / `qrouter run claude --tier fast`，或 `qrouter integrate codex --apply` | 自动配置代理 Provider、MCP 工具与可回滚备份（`qrouter revert`） |
-| **任意 OpenAI / Anthropic 客户端** | 将 Base URL 指向 `http://localhost:41580/v1`（OpenAI）或 `http://localhost:41580`（Anthropic） | 直接使用虚拟模型 `auto`、`auto:long`、`auto:fast`、`auto:boss` |
+| **任意 OpenAI / Anthropic 客户端** | 将 Base URL 指向 `http://localhost:41580/v1`（OpenAI）或 `http://localhost:41580`（Anthropic） | 直接使用虚拟模型 `auto`、`auto:long`、`auto:fast`、`auto:boss` 及自定义角色档位（如 `auto:engineer`、`auto:auditor`、`auto:analyst`、`auto:scribe`、`auto:life`） |
 
 ## 常用 CLI 命令
 
@@ -108,6 +120,7 @@ qrouter ui
 - [架构设计与协议边界](docs/ARCHITECTURE.md)
 - [Tiered Pacing 与 EWMA 算法](docs/PACING_ALGORITHM.md)
 - [单池消耗速率模型推荐设计规范](docs/MODEL_RECOMMENDATION_DESIGN.md)
+- [角色感知路由、跨家族审阅与窗口重置时间 PRD](docs/PRD_ROLE_ROUTING_AND_WINDOW_RESET.md)
 - [多 Harness 接入指南](docs/HARNESS_INTEGRATION.md)
 - [自定义套餐探针开发指南](docs/ADAPTER_GUIDE.md)
 - [通用跨 Harness 技能（SKILL.md）](skills/quota-router/SKILL.md)

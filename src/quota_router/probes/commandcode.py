@@ -88,13 +88,22 @@ class CommandCodeProbe(QuotaProbe):
             mo_rem = max(0.0, float(credits.get("monthlyCredits") or 0.0))
             mo_used = max(0.0, mo_cap - mo_rem)
             mo_pct = min(100.0, max(0.0, (mo_used / mo_cap) * 100.0))
+            raw_mo_reset = credits.get("monthlyResetAt") or (wl.get("monthly") or {}).get("resetAt")
+            if isinstance(raw_mo_reset, (int, float)) and not isinstance(raw_mo_reset, bool):
+                mo_resets_at = _ms_to_iso(raw_mo_reset)
+            elif isinstance(raw_mo_reset, str) and raw_mo_reset.strip():
+                mo_resets_at = raw_mo_reset.strip()
+            else:
+                mo_resets_at = None
             windows["monthly"] = WindowQuota(
                 name="monthly",
                 used_percent=mo_pct,
                 used=round(mo_used, 4),
                 cap=mo_cap,
+                resets_at=mo_resets_at,
                 window_seconds=30.0 * 86400.0,
                 exceeded=(mo_rem <= 0.0),
+                reset_mode="fixed" if mo_resets_at else "unknown",
             )
 
         return QuotaSnapshot(

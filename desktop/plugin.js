@@ -9,6 +9,7 @@
  *  - Settings -> Plugins -> Quota Router page with one-click Open buttons
  *
  * Pure ESM runtime plugin (zero build step) using @hermes/plugin-sdk.
+ * Visual style aligned with Stitch "Quota Router Telemetry Dark" design system.
  */
 
 import {
@@ -86,8 +87,10 @@ function StatusChip({ prefs, health }) {
     label: tip,
     children: jsxs('button', {
       className: cn(
-        'inline-flex h-full items-center gap-1.5 rounded-none px-1.5 text-[0.6875rem] transition-colors',
-        'text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground'
+        'inline-flex h-full items-center gap-1.5 rounded-none px-2 font-mono text-[0.6875rem] transition-colors',
+        online
+          ? 'text-emerald-400 hover:bg-(--chrome-action-hover)'
+          : 'text-amber-400 hover:bg-(--chrome-action-hover)'
       ),
       onClick: () => host.navigate('/quota-router'),
       type: 'button',
@@ -116,35 +119,47 @@ function ConsolePage({ ctx, prefs, health, checkNow }) {
     const ok = await ctx.os.writeClipboard('qrouter start')
     if (ok) {
       setCopied(true)
-      ctx.setTimeout(() => setCopied(false), 2000)
+      ctx.setTimeout(() => setCopied(false), 1800)
     }
   }
 
   return jsxs('div', {
-    className: 'flex h-full w-full flex-col bg-background text-foreground',
+    className: 'flex h-full w-full flex-col bg-[#090D16] text-slate-200',
     children: [
       jsxs('div', {
-        className: 'flex items-center justify-between gap-3 border-b border-border px-4 py-2.5',
+        className:
+          'flex h-10 shrink-0 items-center justify-between gap-3 border-b border-white/[0.08] bg-[#0B101B] px-4 text-xs',
         children: [
           jsxs('div', {
-            className: 'flex items-center gap-2.5 min-w-0',
+            className: 'flex min-w-0 items-center gap-2.5',
             children: [
               jsx(StatusDot, { tone: online ? 'ok' : 'warn' }),
-              jsx('span', { className: 'font-semibold text-sm', children: 'Quota Router Console' }),
+              jsx('span', {
+                className: 'whitespace-nowrap font-semibold tracking-tight text-slate-100',
+                children: 'Quota Router Console'
+              }),
               version
                 ? jsx('span', {
-                    className: 'text-xs text-(--ui-text-tertiary)',
+                    className:
+                      'rounded border border-white/[0.08] bg-white/[0.05] px-1.5 py-0.5 font-mono text-[10px] text-slate-400',
                     children: `v${version}`
                   })
                 : null,
+              !online
+                ? jsx('span', {
+                    className: 'font-mono text-[11px] font-medium text-amber-400',
+                    children: 'Offline'
+                  })
+                : null,
               jsx('span', {
-                className: 'truncate text-xs text-(--ui-text-tertiary) font-mono',
+                className:
+                  'hidden truncate rounded border border-white/[0.06] bg-[#0A0F1A] px-2 py-0.5 font-mono text-[11px] text-slate-400 sm:inline-block',
                 children: dashboardUrl
               })
             ]
           }),
           jsxs('div', {
-            className: 'flex items-center gap-2 shrink-0',
+            className: 'flex shrink-0 items-center gap-2',
             children: [
               jsx(Button, {
                 onClick: () => {
@@ -153,13 +168,13 @@ function ConsolePage({ ctx, prefs, health, checkNow }) {
                 },
                 size: 'sm',
                 variant: 'outline',
-                children: 'Refresh'
+                children: '刷新'
               }),
               jsx(Button, {
                 onClick: () => void ctx.os.openExternal(dashboardUrl),
                 size: 'sm',
                 variant: 'secondary',
-                children: 'Open in Browser'
+                children: '浏览器打开'
               })
             ]
           })
@@ -168,58 +183,72 @@ function ConsolePage({ ctx, prefs, health, checkNow }) {
       online
         ? jsx('iframe', {
             key: `${dashboardUrl}#${reloadNonce}`,
-            className: 'h-full w-full flex-1 border-0 bg-background',
+            className: 'h-full w-full flex-1 border-0 bg-[#090D16]',
             src: dashboardUrl,
             title: 'Quota Router Console'
           })
-        : jsxs('div', {
-            className: 'flex flex-1 flex-col items-center justify-center gap-4 p-8 text-center',
-            children: [
-              jsx(Codicon, { name: 'pulse', size: '2rem' }),
-              jsxs('div', {
-                className: 'max-w-md space-y-1.5',
-                children: [
-                  jsx('h2', {
-                    className: 'text-base font-semibold',
-                    children: 'Quota Router proxy is not running yet'
-                  }),
-                  jsx('p', {
-                    className: 'text-xs text-(--ui-text-secondary)',
-                    children:
-                      'Start the local proxy once in your terminal and this page will load the console automatically.'
-                  })
-                ]
-              }),
-              jsxs('div', {
-                className:
-                  'flex items-center gap-2 rounded-md border border-border bg-muted/40 px-3 py-2 font-mono text-xs',
-                children: [
-                  jsx('code', { children: 'qrouter start' }),
-                  jsx(Button, {
-                    onClick: () => void handleCopyStart(),
-                    size: 'sm',
-                    variant: 'ghost',
-                    children: copied ? 'Copied' : 'Copy'
-                  })
-                ]
-              }),
-              jsxs('div', {
-                className: 'flex items-center gap-2',
-                children: [
-                  jsx(Button, {
-                    onClick: () => void checkNow(),
-                    size: 'sm',
-                    children: 'Check Again'
-                  }),
-                  jsx(Button, {
-                    onClick: () => void ctx.os.openExternal(dashboardUrl),
-                    size: 'sm',
-                    variant: 'outline',
-                    children: 'Open in Browser'
-                  })
-                ]
-              })
-            ]
+        : jsx('div', {
+            className: 'flex flex-1 items-center justify-center p-8',
+            children: jsxs('div', {
+              className:
+                'flex w-full max-w-[500px] flex-col items-center gap-5 rounded-xl border border-white/[0.08] bg-[#111827] p-8 text-center shadow-lg',
+              children: [
+                jsx('div', {
+                  className:
+                    'flex h-12 w-12 items-center justify-center rounded-xl border border-amber-500/30 bg-amber-500/10 text-amber-400',
+                  children: jsx(Codicon, { name: 'pulse', size: '1.5rem' })
+                }),
+                jsxs('div', {
+                  className: 'space-y-2',
+                  children: [
+                    jsx('h2', {
+                      className: 'text-base font-semibold tracking-tight text-slate-50',
+                      children: 'Quota Router 本地代理尚未启动'
+                    }),
+                    jsx('p', {
+                      className: 'mx-auto max-w-sm text-xs leading-relaxed text-slate-400',
+                      children:
+                        '在终端中启动本地代理后，此页面将自动连接并加载实时额度与模型推荐控制台。'
+                    })
+                  ]
+                }),
+                jsxs('div', {
+                  className:
+                    'flex w-full max-w-sm items-center justify-between gap-3 rounded-lg border border-white/[0.08] bg-[#0A0F1A] px-3.5 py-2 font-mono text-xs',
+                  children: [
+                    jsxs('div', {
+                      className: 'flex items-center gap-2 text-slate-200',
+                      children: [
+                        jsx('span', { className: 'select-none text-amber-400', children: '$' }),
+                        jsx('code', { children: 'qrouter start' })
+                      ]
+                    }),
+                    jsx(Button, {
+                      onClick: () => void handleCopyStart(),
+                      size: 'sm',
+                      variant: 'ghost',
+                      children: copied ? '已复制' : '复制命令'
+                    })
+                  ]
+                }),
+                jsxs('div', {
+                  className: 'flex items-center justify-center gap-2.5 pt-1',
+                  children: [
+                    jsx(Button, {
+                      onClick: () => void checkNow(),
+                      size: 'sm',
+                      children: '重新检测'
+                    }),
+                    jsx(Button, {
+                      onClick: () => void ctx.os.openExternal(dashboardUrl),
+                      size: 'sm',
+                      variant: 'outline',
+                      children: '浏览器打开'
+                    })
+                  ]
+                })
+              ]
+            })
           })
     ]
   })
@@ -297,7 +326,7 @@ export default {
         const dashboardUrl = `${normalizeBaseUrl(baseUrl)}/_dashboard`
 
         return jsxs('div', {
-          className: 'space-y-2',
+          className: 'space-y-3',
           children: [
             jsx(ListRow, {
               action: jsxs('div', {
@@ -306,25 +335,25 @@ export default {
                   jsx(Button, {
                     onClick: () => host.navigate('/quota-router'),
                     size: 'sm',
-                    children: 'Open Console'
+                    children: '打开控制台'
                   }),
                   jsx(Button, {
                     onClick: () => void ctx.os.openExternal(dashboardUrl),
                     size: 'sm',
                     variant: 'outline',
-                    children: 'Open in Browser'
+                    children: '浏览器打开'
                   })
                 ]
               }),
               description: online
-                ? `Proxy is online at ${dashboardUrl}`
-                : 'Proxy is currently offline. Run `qrouter start` in your terminal.',
-              title: 'Web Console'
+                ? `本地代理在线 · ${dashboardUrl}`
+                : '代理当前离线 · 请在终端运行 `qrouter start`',
+              title: 'Web 控制台'
             }),
             jsx(ToggleRow, {
               checked: showStatusChip,
-              description: 'Show a live Quota status chip in the bottom status bar for one-click access.',
-              label: 'Show status-bar chip',
+              description: '在底部状态栏显示实时 Quota 状态芯片，点击一键直达控制台。',
+              label: '显示状态栏指示器',
               onChange: on => updatePrefs({ showStatusChip: on })
             }),
             jsx(ListRow, {
@@ -344,12 +373,34 @@ export default {
                     },
                     size: 'sm',
                     variant: 'secondary',
-                    children: 'Save'
+                    children: '保存'
                   })
                 ]
               }),
-              description: 'Local URL where your quota-router proxy is listening.',
-              title: 'Proxy URL'
+              description: 'quota-router 本地代理监听地址。',
+              title: '本地代理地址 (Proxy URL)'
+            }),
+            jsxs('div', {
+              className:
+                'flex items-center justify-between rounded-lg border border-white/[0.08] bg-[#111827] px-3.5 py-2.5 text-xs text-slate-300',
+              children: [
+                jsxs('div', {
+                  className: 'flex items-center gap-1.5',
+                  children: [
+                    jsx('span', { children: '命令面板快捷键:' }),
+                    jsx('kbd', {
+                      className:
+                        'rounded border border-white/[0.12] bg-[#0A0F1A] px-1.5 py-0.5 font-mono text-[11px] text-slate-100',
+                      children: '⌘K'
+                    }),
+                    jsx('span', { className: 'text-slate-500', children: '→' }),
+                    jsx('span', {
+                      className: 'font-mono text-[11px] text-sky-400',
+                      children: 'Open Quota Router Console'
+                    })
+                  ]
+                })
+              ]
             })
           ]
         })

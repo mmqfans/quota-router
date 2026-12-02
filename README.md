@@ -23,19 +23,31 @@ If you use more than one AI subscription, coding plan, or API provider, `quota-r
    - Sticky tiers (`auto:long`) keep each conversation pinned to the same pool to preserve prompt caching, while burst tiers (`auto:fast`) rebalance every request.
 4. **Keep closed OAuth / App subscriptions in the same schedule**
    - Even subscriptions that cannot route through a local API proxy can be tracked as control-plane pools, calibrated in one click from the Web Console or via MCP, and included in AI routing recommendations.
-5. **Recommend the right model inside each pool based on live burn rate**
-   - Automatically weighs multi-window burn rate, 3D model capabilities (`coding`, `reasoning`, `speed`), and unit-safe intra-pool cost on a strict Pareto frontier to recommend the best model for new sessions — plus cache-aware `StayCost` vs. `SwitchCost` advice for active long-context sessions.
-   - Adjust the **Preference Bias slider** (`-1.0` Save Quota to `+1.0` Max Quality) in the Web Console without ever weakening hard rate-limit or wall-imminent safety gates.
-6. **Give every AI coding harness live quota & model awareness via MCP & slash commands**
+5. **Recommend and switch the right model inside each pool in one click**
+   - Automatically weighs multi-window burn rate, 4D model capabilities (`coding`, `reasoning`, `speed`, `writing`), and unit-safe intra-pool cost on a strict Pareto frontier to recommend the best model for new sessions — plus cache-aware `StayCost` vs. `SwitchCost` advice for active long-context sessions.
+   - Compare **Current vs. Recommended Model** directly on each pool card and switch in one click, or tune the **Preference Bias slider** (`-1.0` Save Quota to `+1.0` Max Quality) without ever weakening hard rate-limit or wall-imminent safety gates.
+6. **Route multi-profile agents by role & enforce Cross-Family Review**
+   - Match specialized agent roles (`engineer`, `auditor`, `analyst`, `scribe`, `life`) to the best-fit model family and pool, and automatically keep reviewer/auditor tiers on a **different model family** than your coding tier (`avoid_same_family_as`) to prevent blind-spot echo chambers.
+7. **Track Subscription Reset Countdowns & Pay-As-You-Go API Spend in one dark telemetry console**
+   - View live **5-hour / weekly / monthly reset times & countdowns** next to every subscription quota bar alongside dedicated **Pay-As-You-Go API cards** with live account balances, per-million-token rates, and 24h / 30d USD spend estimates.
+8. **Give every AI coding harness live quota & model awareness via MCP & slash commands**
    - Your AI assistant can check remaining quota (`get_quota_status`), pick the best pool (`recommend_route`), get per-pool model recommendations (`recommend_pool_models`), acknowledge switches (`ack_model_switch`), calibrate throttled pools (`report_pool_event`), and surface a clickable link to the Web Console (`get_console_url`).
 
 ## Feature Highlights
 
-### Interactive Web Console & Zero-Jargon Setup
+### Dark Telemetry Web Console, Reset Countdowns & One-Click Model Switch
 - **One-click open**: Launch from the Hermes Desktop sidebar / status bar / Plugins page, run `qrouter ui`, or type `/quota-console` in chat.
-- **Local config auto-discovery**: Reads existing local harness configs (metadata and env variable names only — never echoes raw secrets) so you can import pools in one click.
-- **Automatic endpoint detection**: Probes `/models` and endpoint URLs to infer OpenAI vs. Anthropic protocol, model lists, and the right quota adapter automatically.
+- **Per-window reset times & countdowns**: Shows live reset timestamps and countdowns next to every 5-hour, weekly, and monthly quota bar, with server `now_utc` clock-offset compensation, calendar validation, `fixed` / `rolling_idle` / `unknown` semantic fallbacks, full timezone hover tooltips, and `visibilitychange` background polling throttling.
+- **Dedicated Pay-As-You-Go API cards**: Separates metered API providers from subscription coding plans, displaying unit input/output token rates, live account balances (e.g., DeepSeek `/user/balance`), 24h / 30d USD estimates, and an inline model selector.
+- **One-click model switch**: 2-row **Current vs. Recommended Model** comparison on every pool card with instant `POST /_api/pools/<id>/switch-model` switching (strict same-origin CSRF) and collapsible Pareto frontier tables.
+- **Local config & `.env` auto-discovery**: Reads existing local harness configs and `.env` variable names only (never echoes raw secrets) and probes `/models` to infer OpenAI vs. Anthropic protocol, model lists, and the right quota adapter automatically.
 - **Live pool calibration & controls**: Refresh probes, calibrate 5h/weekly/monthly usage, mark temporary throttling, and add or remove pools live without restarting.
+
+### Role-Aware Multi-Profile Routing & Cross-Family Review
+- **4D capability profiles & 12-family recognition**: Extends the model catalog to 4 dimensions (`coding`, `reasoning`, `speed`, `writing`) across legacy tasks (`long`, `fast`, `boss`, `general`) and 5 role tasks (`engineer`, `auditor`, `analyst`, `scribe`, `life`), with automatic 12-family inference (`claude`, `gpt`, `gemini`, `glm`, `minimax`, `kimi`, `deepseek`, `qwen`, `doubao`, `llama`, `mistral`, `grok`).
+- **Opt-in unbiased cross-pool fusion**: Set `role_score_weight` on any tier to blend multi-window quota health with role suitability while keeping zero cross-pool cost bias when quota headroom is healthy.
+- **Concurrency-safe Cross-Family Review**: Set `avoid_same_family_as` (with `family_conflict_penalty` or `strict_cross_family = true`) so an auditor/reviewer tier avoids the model family actively serving your coding tier. Supports both **cross-protocol isolation** and **same-protocol failover** via an atomic CAS state machine, returning explicit `503 cross_family_exhausted` in strict mode when no distinct family is available.
+- **Multi-protocol tier preview**: Tier cards in `/_dashboard` and `/_status` surface role task badges, cross-family constraints, and protocol-aware live picks (`preferred_protocol`).
 
 ### Native Multi-Harness Plugin Support
 - **Hermes (Desktop + CLI)**: Ships `plugin.yaml`, `__init__.py`, and `desktop/plugin.js` — adds a **Quota Router** sidebar item, an in-app embedded console page, a live status-bar indicator dot, a **Settings ▸ Plugins** page with quick-open buttons, `⌘K` palette entry, and `/quota-console` / `/quota-status` slash commands.
@@ -81,7 +93,7 @@ qrouter ui
 | **Gemini CLI / Antigravity** | `gemini extensions install https://github.com/mmqfans/quota-router` or `qrouter integrate agy --apply` | Auto-registered MCP server, `AGENTS.md` context, `/quota-console`, `/quota-status`, `/quota-route`, Skill |
 | **OpenCode** | Point OpenCode to `opencode.json` / `.mcp.json` or launch via `qrouter run opencode` | Local MCP control plane + universal Skill |
 | **Codex / Claude Code** | Zero-invasion `qrouter run codex --tier long` / `qrouter run claude --tier fast`, or `qrouter integrate codex --apply` | Pre-configured proxy provider, MCP tools, and reversible backup (`qrouter revert`) |
-| **Any OpenAI / Anthropic Client** | Point base URL to `http://localhost:41580/v1` (OpenAI) or `http://localhost:41580` (Anthropic) | Virtual models `auto`, `auto:long`, `auto:fast`, `auto:boss` |
+| **Any OpenAI / Anthropic Client** | Point base URL to `http://localhost:41580/v1` (OpenAI) or `http://localhost:41580` (Anthropic) | Virtual models `auto`, `auto:long`, `auto:fast`, `auto:boss`, plus custom role tiers (`auto:engineer`, `auto:auditor`, `auto:analyst`, `auto:scribe`, `auto:life`) |
 
 ## CLI Reference
 
@@ -108,6 +120,7 @@ qrouter ui
 - [Architecture & Protocol Design](docs/ARCHITECTURE.md)
 - [Tiered Pacing & EWMA Algorithm](docs/PACING_ALGORITHM.md)
 - [Burn-Rate-Aware Model Recommendation Spec](docs/MODEL_RECOMMENDATION_DESIGN.md)
+- [Role-Aware Routing, Cross-Family Review & Window Reset PRD](docs/PRD_ROLE_ROUTING_AND_WINDOW_RESET.md)
 - [Harness Integration Guide](docs/HARNESS_INTEGRATION.md)
 - [Writing Custom Probe Adapters](docs/ADAPTER_GUIDE.md)
 - [Universal Cross-Harness Skill](skills/quota-router/SKILL.md)

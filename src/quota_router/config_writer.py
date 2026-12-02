@@ -20,6 +20,7 @@ from quota_router.config import (
     is_valid_http_url,
 )
 from quota_router.credentials import CredentialRef
+from quota_router.models import assert_all_finite
 
 DEFAULT_LOCAL_ENV_PATH = Path("~/.config/quota-router/.env").expanduser()
 _VALID_ENV_VAR_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
@@ -31,6 +32,7 @@ def _toml_str(val: str) -> str:
 
 
 def _toml_val(val: Any) -> str:
+    assert_all_finite(val)
     if isinstance(val, bool):
         return "true" if val else "false"
     if isinstance(val, (int, float)):
@@ -152,7 +154,7 @@ def serialize_config_to_toml(cfg: RouterConfig) -> str:
         lines.append(f"[pools.{pid}]")
         lines.append(f"display_name = {_toml_str(pool.display_name)}")
         lines.append(f"probe = {_toml_str(pool.probe)}")
-        lines.append(f"protocols = {_toml_val(pool.protocols)}")
+        lines.append(f"protocols = {_toml_val(list(pool.protocols))}")
         if pool.base_url:
             lines.append(f"base_url = {_toml_str(pool.base_url)}")
         lines.append(f"auth_header = {_toml_str(pool.auth_header)}")
@@ -214,12 +216,25 @@ def serialize_config_to_toml(cfg: RouterConfig) -> str:
         lines.append("")
 
     for tname, tier in cfg.tiers.items():
+        assert_all_finite(
+            {
+                "family_conflict_penalty": tier.family_conflict_penalty,
+                "role_score_weight": tier.role_score_weight,
+            }
+        )
         lines.append(f"[tiers.{tname}]")
         if tier.description:
             lines.append(f"description = {_toml_str(tier.description)}")
         lines.append(f"sticky = {_toml_val(tier.sticky)}")
         if tier.max_context_tokens is not None:
             lines.append(f"max_context_tokens = {tier.max_context_tokens}")
+        lines.append(f"task = {_toml_str(tier.task)}")
+        if tier.preferred_protocol is not None:
+            lines.append(f"preferred_protocol = {_toml_str(tier.preferred_protocol)}")
+        lines.append(f"avoid_same_family_as = {_toml_val(list(tier.avoid_same_family_as))}")
+        lines.append(f"family_conflict_penalty = {_toml_val(tier.family_conflict_penalty)}")
+        lines.append(f"strict_cross_family = {_toml_val(tier.strict_cross_family)}")
+        lines.append(f"role_score_weight = {_toml_val(tier.role_score_weight)}")
         lines.append("candidates = [")
         for c in tier.candidates:
             parts = [f"pool = {_toml_str(c.pool)}", f"model = {_toml_str(c.model)}", f"priority = {c.priority}"]

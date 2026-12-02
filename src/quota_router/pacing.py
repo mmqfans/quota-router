@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import threading
+import time
 from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -17,7 +19,7 @@ from quota_router.catalog import (
     normalize_pool_costs,
     resolve_model_profile,
 )
-from quota_router.config import PacingConfig, PeakPricingConfig, PoolConfig, RouterConfig, TierCandidate
+from quota_router.config import PacingConfig, PeakPricingConfig, PoolConfig, RouterConfig, TierCandidate, TierConfig
 from quota_router.models import (
     ActiveSessionAdvice,
     CandidateScore,
@@ -42,6 +44,32 @@ DEFAULT_WINDOW_SECONDS: dict[str, float] = {
 NO_WALL_BEFORE_RESET_MINUTES = 100_800.0  # 70-day named sentinel when window resets before hitting wall
 EWMA_FRESH_MAX_AGE_SECONDS = 1800.0
 EWMA_MIN_EFFECTIVE_FLOOR = 0.5  # Continuous floor (%/h) preventing 0.05 discontinuity
+C_USD_REF = 3.0  # Fixed global USD/1M anchor for cross-pool IIA symmetry at B=1.0
+
+
+def resolve_tier_preview_protocol(tier: TierConfig, pools: dict[str, PoolConfig]) -> str:
+    """Deterministic 4-step protocol resolver for /_status tier preview (never mutates runtime routing)."""
+    if tier.preferred_protocol:
+        return tier.preferred_protocol
+    enabled_cands: list[tuple[float, PoolConfig]] = []
+    supported_all: set[str] = set()
+    for cand in tier.candidates:
+        pool = pools.get(cand.pool)
+        if pool is None or not pool.enabled or pool.control_plane_only:
+            continue
+        protos = list(pool.protocols or [])
+        if protos:
+            enabled_cands.append((float(cand.priority), pool))
+            supported_all.update(protos)
+    if "chat_completions" in supported_all:
+        return "chat_completions"
+    if enabled_cands:
+        enabled_cands.sort(key=lambda item: item[0], reverse=True)
+        for _, pool in enabled_cands:
+            protos = list(pool.protocols or [])
+            if protos:
+                return protos[0]
+    return "chat_completions"
 
 
 def _clamp(val: float, lo: float, hi: float) -> float:
@@ -457,6 +485,240 @@ class PacingRouter:
             self.tz: timezone | ZoneInfo = ZoneInfo(config.server.timezone)
         except Exception:
             self.tz = timezone.utc
+        # Strict leaf lock: guards pure in-memory family state only, never held across network or SQLite I/O.
+        self._tier_family_lock = threading.RLock()
+        self._family_seq: int = 0
+        self._tier_confirmed_family: dict[str, tuple[str, float, int]] = {}
+        self._tier_inflight_family: dict[str, dict[int, tuple[str, float]]] = {}
+        self._warmup_confirmed_families()
+
+    def _resolve_model_family(
+        self,
+        pool: PoolConfig | None,
+        model_id: str,
+        *,
+        builtin_catalog: dict[str, dict[str, Any]] | None = None,
+        user_catalog: dict[str, dict[str, Any]] | None = None,
+    ) -> str:
+        if not model_id:
+            return "unknown"
+        try:
+            prof = resolve_model_profile(
+                model_id,
+                pool_overrides=pool.model_overrides if pool else None,
+                pool_costs=pool.model_costs if pool else None,
+                user_catalog=user_catalog,
+                builtin_catalog=builtin_catalog,
+            )
+            return prof.family or "unknown"
+        except Exception:
+            return "unknown"
+
+    def _warmup_confirmed_families(self) -> None:
+        """Warm up confirmed tier families from recent 2xx SQLite events (outside leaf lock)."""
+        ttl = float(self.config.pacing.session_ttl_seconds)
+        now_ts = time.time()
+        builtin_cat = load_builtin_catalog()
+        user_cat, _ = load_user_catalog()
+        for tname in self.config.tiers:
+            try:
+                latest = self.store.get_latest_tier_2xx_model(tname, min_ts=now_ts - ttl)
+            except Exception:
+                latest = None
+            if not latest:
+                continue
+            pool_id, model_id, ts = latest
+            fam = self._resolve_model_family(
+                self.config.pools.get(pool_id),
+                model_id,
+                builtin_catalog=builtin_cat,
+                user_catalog=user_cat,
+            )
+            if fam and fam != "unknown":
+                with self._tier_family_lock:
+                    self._family_seq += 1
+                    self._tier_confirmed_family[tname] = (fam, ts, self._family_seq)
+
+    def begin_tier_family(self, tier: str, family: str, now_ts: float | None = None) -> int:
+        """Allocate a monotonic CAS token and record an in-flight tier family."""
+        ts = now_ts if now_ts is not None else time.time()
+        with self._tier_family_lock:
+            self._family_seq += 1
+            token = self._family_seq
+            if family and family != "unknown":
+                bucket = self._tier_inflight_family.setdefault(tier, {})
+                bucket[token] = (family, ts)
+            return token
+
+    def update_tier_family(self, tier: str, token: int, family: str, now_ts: float | None = None) -> None:
+        """Update the active family for an in-flight CAS token during failover."""
+        ts = now_ts if now_ts is not None else time.time()
+        with self._tier_family_lock:
+            bucket = self._tier_inflight_family.setdefault(tier, {})
+            if family and family != "unknown":
+                bucket[token] = (family, ts)
+            else:
+                bucket.pop(token, None)
+
+    def confirm_tier_family(self, tier: str, token: int, family: str, now_ts: float | None = None) -> None:
+        """Remove in-flight token and monotonically advance confirmed family on 2xx."""
+        ts = now_ts if now_ts is not None else time.time()
+        with self._tier_family_lock:
+            bucket = self._tier_inflight_family.get(tier)
+            if bucket is not None:
+                bucket.pop(token, None)
+                if not bucket:
+                    self._tier_inflight_family.pop(tier, None)
+            if not family or family == "unknown":
+                return
+            existing = self._tier_confirmed_family.get(tier)
+            if existing is None or ts > existing[1] or (ts == existing[1] and token > existing[2]):
+                self._tier_confirmed_family[tier] = (family, ts, token)
+
+    def rollback_tier_family(self, tier: str, token: int) -> None:
+        """Idempotently drop an in-flight CAS token; NEVER overwrites confirmed family."""
+        with self._tier_family_lock:
+            bucket = self._tier_inflight_family.get(tier)
+            if bucket is not None:
+                bucket.pop(token, None)
+                if not bucket:
+                    self._tier_inflight_family.pop(tier, None)
+
+    def get_active_tier_family(
+        self,
+        tier: str,
+        now_ts: float | None = None,
+        ttl: float | None = None,
+        *,
+        builtin_catalog: dict[str, dict[str, Any]] | None = None,
+        user_catalog: dict[str, dict[str, Any]] | None = None,
+    ) -> str | None:
+        """Read active family: fresh in_flight -> fresh confirmed -> cross-process SQLite 2xx fallback."""
+        ts = now_ts if now_ts is not None else time.time()
+        eff_ttl = float(ttl if ttl is not None else self.config.pacing.session_ttl_seconds)
+        with self._tier_family_lock:
+            bucket = self._tier_inflight_family.get(tier)
+            if bucket:
+                expired_tokens = [tok for tok, (_, t0) in bucket.items() if (ts - t0) > eff_ttl]
+                for tok in expired_tokens:
+                    bucket.pop(tok, None)
+                if bucket:
+                    best_tok = max(bucket.keys(), key=lambda tok: (bucket[tok][1], tok))
+                    return bucket[best_tok][0]
+                self._tier_inflight_family.pop(tier, None)
+            conf = self._tier_confirmed_family.get(tier)
+            if conf is not None and (ts - conf[1]) <= eff_ttl:
+                return conf[0]
+
+        # Cross-process read fallback outside leaf lock
+        try:
+            latest = self.store.get_latest_tier_2xx_model(tier, min_ts=ts - eff_ttl)
+        except Exception:
+            latest = None
+        if latest:
+            pool_id, model_id, _ = latest
+            fam = self._resolve_model_family(
+                self.config.pools.get(pool_id),
+                model_id,
+                builtin_catalog=builtin_catalog,
+                user_catalog=user_catalog,
+            )
+            if fam and fam != "unknown":
+                return fam
+        return None
+
+    def _is_pool_statically_healthy(
+        self,
+        pool: PoolConfig,
+        cand: TierCandidate,
+        snapshots: dict[str, QuotaSnapshot],
+        now_utc: datetime,
+    ) -> bool:
+        if not pool.enabled:
+            return False
+        now_ts = now_utc.timestamp()
+        if self.store.get_cooldown_remaining(pool.pool_id, cand.model, now_ts=now_ts) > 0:
+            return False
+        snap = snapshots.get(pool.pool_id)
+        exp_str = (snap.expires_at if snap and snap.expires_at else None) or pool.expires_at
+        exp_dt = parse_iso_dt(exp_str, fallback_tz=self.tz)
+        if exp_dt is not None and now_utc >= exp_dt:
+            return False
+        if snap and snap.throttled_until:
+            th_dt = parse_iso_dt(snap.throttled_until, fallback_tz=self.tz)
+            if th_dt and now_utc < th_dt:
+                return False
+        cutoffs = resolve_effective_cutoffs(self.config.pacing, pool, cand)
+        windows = snap.windows if (snap and snap.ok) else {}
+        for wname, cutoff in cutoffs.items():
+            win = windows.get(wname)
+            if win is None or is_window_reset_elapsed(win, now_utc):
+                continue
+            if win.exceeded or win.used_percent >= cutoff:
+                return False
+        return True
+
+    def resolve_peer_active_family(
+        self,
+        peer: str,
+        *,
+        session_id: str | None,
+        snapshots: dict[str, QuotaSnapshot],
+        now_utc: datetime,
+        builtin_catalog: dict[str, dict[str, Any]] | None = None,
+        user_catalog: dict[str, dict[str, Any]] | None = None,
+    ) -> str | None:
+        """1-hop deterministic peer family resolver (never substitutes caller's protocol)."""
+        peer_tier = self.config.tiers.get(peer)
+        if peer_tier is None:
+            return None
+        now_ts = now_utc.timestamp()
+
+        # Step 1: session_pins hit for peer:session_id
+        if session_id:
+            pin = self.store.get_session_pin(f"{peer}:{session_id}", now_ts=now_ts)
+            if pin:
+                fam = self._resolve_model_family(
+                    self.config.pools.get(pin[0]),
+                    pin[1],
+                    builtin_catalog=builtin_catalog,
+                    user_catalog=user_catalog,
+                )
+                if fam and fam != "unknown":
+                    return fam
+
+        # Step 2: in_flight -> confirmed -> cross-process SQLite fallback
+        fam = self.get_active_tier_family(
+            peer,
+            now_ts=now_ts,
+            ttl=float(self.config.pacing.session_ttl_seconds),
+            builtin_catalog=builtin_catalog,
+            user_catalog=user_catalog,
+        )
+        if fam and fam != "unknown":
+            return fam
+
+        # Step 3: deterministic static fallback using peer's own preferred_protocol (or protocol-agnostic health)
+        sorted_cands = sorted(peer_tier.candidates, key=lambda c: float(c.priority), reverse=True)
+        for cand in sorted_cands:
+            pool = self.config.pools.get(cand.pool)
+            if pool is None or not self._is_pool_statically_healthy(pool, cand, snapshots, now_utc):
+                continue
+            if peer_tier.preferred_protocol and not pool.control_plane_only:
+                if peer_tier.preferred_protocol not in (pool.protocols or []):
+                    continue
+            model_name = cand.model or str(pool.options.get("active_model") or "")
+            fam = self._resolve_model_family(
+                pool,
+                model_name,
+                builtin_catalog=builtin_catalog,
+                user_catalog=user_catalog,
+            )
+            if fam and fam != "unknown":
+                return fam
+
+        # Step 4: unknown -> skip penalty
+        return None
 
     def get_effective_preference_bias(self) -> float:
         """Read runtime_preferences['preference_bias'] from SQLite (overriding config.toml default)."""
@@ -528,6 +790,11 @@ class PacingRouter:
         now_utc: datetime,
         now_local: datetime,
         sticky_target: tuple[str, str] | None = None,
+        tier_cfg: TierConfig | None = None,
+        avoided_families: set[str] | None = None,
+        context_tokens: int = 0,
+        builtin_catalog: dict[str, dict[str, Any]] | None = None,
+        user_catalog: dict[str, dict[str, Any]] | None = None,
     ) -> CandidateScore:
         pool = self.config.pools.get(cand.pool)
         if pool is None or not pool.enabled:
@@ -542,6 +809,15 @@ class PacingRouter:
             )
 
         upstream_model = pool.resolve_upstream_model(cand.model)
+        prof = resolve_model_profile(
+            cand.model,
+            pool_overrides=pool.model_overrides,
+            pool_costs=pool.model_costs,
+            user_catalog=user_catalog,
+            builtin_catalog=builtin_catalog,
+        )
+        cand_family = prof.family or "unknown"
+
         if pool.control_plane_only and not include_control_plane:
             return CandidateScore(
                 pool_id=pool.pool_id,
@@ -552,6 +828,7 @@ class PacingRouter:
                 score=-1e9,
                 reason="control_plane_only",
                 control_plane_only=True,
+                family=cand_family,
             )
 
         if not pool.control_plane_only and not include_control_plane and protocol not in pool.protocols:
@@ -563,6 +840,7 @@ class PacingRouter:
                 eligible=False,
                 score=-1e9,
                 reason=f"protocol_unsupported({protocol})",
+                family=cand_family,
             )
 
         now_ts = now_utc.timestamp()
@@ -578,6 +856,7 @@ class PacingRouter:
                 reason=f"cooldown({int(math.ceil(cooldown_rem))}s)",
                 control_plane_only=pool.control_plane_only,
                 cooldown_remaining_seconds=cooldown_rem,
+                family=cand_family,
             )
 
         snap = snapshots.get(pool.pool_id)
@@ -593,6 +872,7 @@ class PacingRouter:
                 score=-1e9,
                 reason="plan_expired",
                 control_plane_only=pool.control_plane_only,
+                family=cand_family,
             )
 
         if snap and snap.throttled_until:
@@ -609,6 +889,7 @@ class PacingRouter:
                     reason=f"throttled({int(math.ceil(rem))}s)",
                     control_plane_only=pool.control_plane_only,
                     cooldown_remaining_seconds=rem,
+                    family=cand_family,
                 )
 
         cutoffs = resolve_effective_cutoffs(self.config.pacing, pool, cand)
@@ -627,7 +908,23 @@ class PacingRouter:
                     score=-1e5,
                     reason=f"{wname}_cutoff({win.used_percent:.1f}%>={cutoff:.1f}%)",
                     control_plane_only=pool.control_plane_only,
+                    family=cand_family,
                 )
+
+        # Cross-family hard gate (strict_cross_family=True)
+        family_conflict = bool(avoided_families and cand_family != "unknown" and cand_family in avoided_families)
+        if family_conflict and tier_cfg is not None and tier_cfg.strict_cross_family:
+            return CandidateScore(
+                pool_id=pool.pool_id,
+                model=cand.model,
+                upstream_model=upstream_model,
+                tier=tier_name,
+                eligible=False,
+                score=-1e5,
+                reason=f"cross_family_conflict({cand_family})",
+                control_plane_only=pool.control_plane_only,
+                family=cand_family,
+            )
 
         score = float(cand.priority) * 10.0
         reasons: list[str] = [f"prio={cand.priority:g}"]
@@ -691,6 +988,57 @@ class PacingRouter:
             score += sticky_bonus
             reasons.append(f"sticky=+{sticky_bonus:g}")
 
+        # Role-aware unbiased cross-pool fusion (explicit opt-in via role_score_weight > 0)
+        if tier_cfg is not None and tier_cfg.role_score_weight > 0.0:
+            q_task = compute_task_quality(prof, tier_cfg.task)
+            if pool.probe == "metering":
+                r_in = TASK_INPUT_RATIO.get(tier_cfg.task, 0.70)
+                raw_usd = max(0.0, r_in * prof.input_price_per_mtok + (1.0 - r_in) * prof.output_price_per_mtok)
+                c_usd_norm = _clamp(raw_usd / C_USD_REF, 0.0, 20.0)
+                over_usd = max(0.0, c_usd_norm - 1.0)
+                cost_pen = min(45.0, 4.0 * math.log1p(over_usd) + 3.0 * math.log1p(c_usd_norm))
+            else:
+                m_cost = max(0.0, float(pool.model_costs.get(cand.model, prof.credit_multiplier)))
+                ctx_mult = (
+                    _clamp(prof.long_context_multiplier, 1.0, 20.0)
+                    if (prof.long_context_threshold is not None and context_tokens >= prof.long_context_threshold)
+                    else 1.0
+                )
+                c_fixed = _clamp(m_cost * peak_mult * ctx_mult, 0.0, 20.0)
+                ewma_info = self.store.get_burn_rate_info(pool.pool_id, "five_hour")
+                b_info = evaluate_window_budgets(
+                    pool=pool,
+                    snap=snap,
+                    cutoffs=cutoffs,
+                    pacing_cfg=self.config.pacing,
+                    ewma_info=ewma_info,
+                    now_utc=now_utc,
+                    tz=self.tz,
+                )
+                eff_bias = self.get_effective_preference_bias()
+                b_score = _clamp(b_info["b_physical"] * (2.0 ** (0.6 * eff_bias)), 0.25, 4.0)
+                b_safe = max(0.25, b_score)
+                over = max(0.0, (c_fixed - b_safe) / b_safe)
+                cost_pen = min(
+                    45.0,
+                    (4.0 / b_safe) * math.log1p(over) + (3.0 / max(0.5, b_safe)) * math.log1p(c_fixed),
+                )
+            s_role = tier_cfg.role_score_weight * _clamp((q_task - 75.0) - cost_pen, -35.0, 25.0)
+            if math.isfinite(s_role):
+                score += s_role
+                reasons.append(f"role({tier_cfg.task})={s_role:+.1f}")
+
+        # Cross-family soft penalty
+        if family_conflict and tier_cfg is not None:
+            s_family = -float(tier_cfg.family_conflict_penalty)
+            if math.isfinite(s_family):
+                score += s_family
+                reasons.append(f"family_conflict({cand_family})={s_family:+.1f}")
+
+        if not math.isfinite(score):
+            score = -1e9
+            reasons.append("non_finite_score_clamped")
+
         return CandidateScore(
             pool_id=pool.pool_id,
             model=cand.model,
@@ -705,6 +1053,7 @@ class PacingRouter:
             peak_multiplier=peak_mult,
             sticky_hit=sticky_hit,
             control_plane_only=pool.control_plane_only,
+            family=cand_family,
         )
 
     def route(
@@ -723,6 +1072,8 @@ class PacingRouter:
         now_u = now_utc or datetime.now(timezone.utc)
         now_l = now_u.astimezone(self.tz)
         snapshots = self.store.get_all_snapshots()
+        builtin_cat = load_builtin_catalog()
+        user_cat, _ = load_user_catalog()
 
         if override_pool and override_pool in self.config.pools:
             pool = self.config.pools[override_pool]
@@ -736,6 +1087,8 @@ class PacingRouter:
                 snapshots=snapshots,
                 now_utc=now_u,
                 now_local=now_l,
+                builtin_catalog=builtin_cat,
+                user_catalog=user_cat,
             )
             return RouteDecision(
                 requested_model=requested_model,
@@ -755,6 +1108,22 @@ class PacingRouter:
             body=body,
             include_control_plane=include_control_plane,
         )
+        tier_cfg = self.config.tiers.get(tier_name)
+        ctx_tokens = estimate_context_tokens(body)
+
+        avoided_families: set[str] = set()
+        if tier_cfg is not None and tier_cfg.avoid_same_family_as:
+            for peer in tier_cfg.avoid_same_family_as:
+                pfam = self.resolve_peer_active_family(
+                    peer,
+                    session_id=session_id,
+                    snapshots=snapshots,
+                    now_utc=now_u,
+                    builtin_catalog=builtin_cat,
+                    user_catalog=user_cat,
+                )
+                if pfam and pfam != "unknown":
+                    avoided_families.add(pfam)
 
         sticky_target: tuple[str, str] | None = None
         if sticky and session_id:
@@ -770,6 +1139,11 @@ class PacingRouter:
                 now_utc=now_u,
                 now_local=now_l,
                 sticky_target=sticky_target,
+                tier_cfg=tier_cfg,
+                avoided_families=avoided_families,
+                context_tokens=ctx_tokens,
+                builtin_catalog=builtin_cat,
+                user_catalog=user_cat,
             )
             for c in candidates
         ]
@@ -778,9 +1152,17 @@ class PacingRouter:
         selected = eligible[0] if eligible else None
 
         retry_after: int | None = None
+        error_code: str | None = None
         if selected is None:
             cooldowns = [s.cooldown_remaining_seconds for s in scored if s.cooldown_remaining_seconds > 0]
             retry_after = int(math.ceil(min(cooldowns))) if cooldowns else self.config.pacing.default_cooldown_seconds
+            if (
+                tier_cfg is not None
+                and tier_cfg.strict_cross_family
+                and avoided_families
+                and any(s.reason.startswith("cross_family_conflict(") for s in scored)
+            ):
+                error_code = "cross_family_exhausted"
         elif sticky and session_id:
             self.store.set_session_pin(
                 f"{tier_name}:{session_id}",
@@ -800,6 +1182,8 @@ class PacingRouter:
             ranked_candidates=scored,
             override_used=bool(override_model),
             retry_after_seconds=retry_after,
+            error_code=error_code,
+            avoided_families=sorted(avoided_families),
         )
 
     # --- Per-Pool Advisory Model Recommendation Engine (v9, strictly SELECT-only) ---

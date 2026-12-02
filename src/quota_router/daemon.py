@@ -21,6 +21,8 @@ LOG_FILE = DEFAULT_DATA_DIR / "proxy.log"
 
 def check_readyz(host: str, port: int, timeout: float = 1.5) -> dict[str, Any] | None:
     probe_host = "localhost" if host in ("0.0.0.0", "::", "") else host
+    if ":" in probe_host and not probe_host.startswith("["):
+        probe_host = f"[{probe_host}]"
     url = f"http://{probe_host}:{port}/readyz"
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
@@ -59,9 +61,10 @@ def start_daemon(
     pid_file.parent.mkdir(parents=True, exist_ok=True)
     log_file.parent.mkdir(parents=True, exist_ok=True)
 
-    cmd = [sys.executable, "-m", "quota_router", "serve"]
+    cmd = [sys.executable, "-m", "quota_router"]
     if config_path:
         cmd.extend(["--config", config_path])
+    cmd.append("serve")
 
     with log_file.open("a", encoding="utf-8") as lf:
         proc = subprocess.Popen(
@@ -84,6 +87,21 @@ def start_daemon(
     return False, f"Proxy started (pid={proc.pid}) but /readyz did not become ready within {wait_seconds}s. Check {log_file}."
 
 
+def _pid_alive(pid: int) -> bool:
+    try:
+        # Reap our own exited child; otherwise it lingers as a zombie that kill(0) still reports as alive.
+        reaped, _ = os.waitpid(pid, os.WNOHANG)
+        if reaped:
+            return False
+    except ChildProcessError:
+        pass  # Not our child (e.g. started by an earlier CLI invocation); kill(0) below is authoritative.
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
 def stop_daemon(pid_file: Path = PID_FILE) -> tuple[bool, str]:
     pid = read_pid(pid_file)
     if pid is None or pid <= 0:
@@ -93,11 +111,11 @@ def stop_daemon(pid_file: Path = PID_FILE) -> tuple[bool, str]:
     try:
         os.kill(pid, signal.SIGTERM)
         for _ in range(25):
-            try:
-                os.kill(pid, 0)
-                time.sleep(0.1)
-            except OSError:
+            if not _pid_alive(pid):
                 break
+            time.sleep(0.1)
+        if _pid_alive(pid):
+            return False, f"Proxy (pid={pid}) did not exit within timeout."
         pid_file.unlink(missing_ok=True)
         return True, f"Stopped proxy (pid={pid})."
     except OSError as exc:
@@ -112,9 +130,10 @@ def generate_launchd_plist(
     log_file: str | None = None,
 ) -> str:
     py = python_bin or sys.executable
-    args = [py, "-m", "quota_router", "serve"]
+    args = [py, "-m", "quota_router"]
     if config_path:
         args.extend(["--config", config_path])
+    args.append("serve")
     out_log = str(log_file or LOG_FILE)
     payload = {
         "Label": label,

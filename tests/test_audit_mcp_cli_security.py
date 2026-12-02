@@ -11,8 +11,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from quota_router import daemon
+from quota_router.cli import build_parser
 from quota_router.config import load_config_from_dict
 from quota_router.credentials import CredentialRef, redact_secrets
+from quota_router.daemon import check_readyz, start_daemon, stop_daemon
+from quota_router.discovery import infer_probe_from_url
 from quota_router.integrate import integrate_harness, revert_harness, run_harness
 from quota_router.mcp_server import MCPServer
 from quota_router.store import StateStore
@@ -133,6 +137,141 @@ class TestAuditMCPCLISecurity(unittest.TestCase):
         for rel in ("README.md", "README.zh-CN.md", "config.example.toml", "skills/quota-router/SKILL.md"):
             content = (repo / rel).read_text(encoding="utf-8")
             self.assertEqual(redact_secrets(content), content, f"Possible secret leaked in {rel}")
+
+    def test_global_and_subcommand_config_flag_both_parse(self) -> None:
+        # Regression: `serve --config X` used to fail with "unrecognized arguments" because -c existed only
+        # on the top-level parser. Both positions must populate args.config without clobbering each other.
+        parser = build_parser()
+        for cmd in ("serve", "mcp"):
+            top = parser.parse_args(["--config", "/tmp/a.toml", cmd])
+            sub = parser.parse_args([cmd, "--config", "/tmp/a.toml"])
+            self.assertEqual(top.config, "/tmp/a.toml", cmd)
+            self.assertEqual(sub.config, "/tmp/a.toml", cmd)
+        # Unlike the top-level default None, the subcommand copy must not reset an earlier top-level value.
+        self.assertEqual(parser.parse_args(["-c", "/tmp/a.toml", "serve"]).config, "/tmp/a.toml")
+        self.assertIsNone(parser.parse_args(["serve"]).config)
+
+    def test_run_harness_passthrough_dash_c_is_not_eaten_as_config(self) -> None:
+        # `run` forwards unknown flags to the harness via REMAINDER; adding -c to every subparser must not
+        # capture a harness's own `-c key=value` override.
+        ns = build_parser().parse_args(["run", "codex", "-c", "model=x"])
+        self.assertIsNone(ns.config)
+        self.assertEqual(ns.extra_args, ["-c", "model=x"])
+
+    def test_daemon_and_integrations_emit_config_before_subcommand(self) -> None:
+        cfg_path = "/tmp/a.toml"
+        plist = daemon.generate_launchd_plist(config_path=cfg_path, python_bin="/usr/bin/python3")
+        self.assertLess(plist.index("<string>--config</string>"), plist.index("<string>serve</string>"))
+
+        cfg = load_config_from_dict({"server": {"host": "127.0.0.1", "port": 41580}})
+        cfg.config_path = cfg_path
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            res = integrate_harness("codex", cfg, apply=False, home_dir=home, backup_dir=home / "bak")
+            self.assertIn('args = ["-m", "quota_router", "--config", "/tmp/a.toml", "mcp"]', res["preview"])
+            agy = integrate_harness("agy", cfg, apply=False, home_dir=home, backup_dir=home / "bak")
+            self.assertEqual(
+                agy["mcp_config_snippet"]["mcpServers"]["quota-router"]["args"],
+                ["-m", "quota_router", "--config", cfg_path, "mcp"],
+            )
+
+    def test_start_stop_daemon_lifecycle_on_ephemeral_port(self) -> None:
+        # Real subprocess: start_daemon must return ready, /readyz must answer 200, and stop_daemon must stop it.
+        import socket
+
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_file = root / "config.toml"
+            cfg_file.write_text(
+                f'[server]\nhost = "127.0.0.1"\nport = {port}\n'
+                f'state_db = "{root / "state.db"}"\naudit_log = "{root / "audit.jsonl"}"\n',
+                encoding="utf-8",
+            )
+            pid_file = root / "proxy.pid"
+            log_file = root / "proxy.log"
+            ok, msg = start_daemon(
+                config_path=str(cfg_file),
+                host="127.0.0.1",
+                port=port,
+                pid_file=pid_file,
+                log_file=log_file,
+                wait_seconds=15,
+            )
+            try:
+                self.assertTrue(ok, msg)
+                self.assertTrue(pid_file.is_file())
+                ready = check_readyz("127.0.0.1", port, timeout=2.0)
+                self.assertIsNotNone(ready)
+                self.assertTrue((ready or {}).get("ready"))
+            finally:
+                stopped, stop_msg = stop_daemon(pid_file)
+            self.assertTrue(stopped, stop_msg)
+            self.assertFalse(pid_file.exists())
+            self.assertIsNone(check_readyz("127.0.0.1", port, timeout=0.5))
+
+    def test_infer_probe_word_boundary_for_ark(self) -> None:
+        # Substring "ark" must not match "spark"/"dark"/"benchmark"; real Volcengine Ark hosts/env names must match.
+        self.assertEqual(infer_probe_from_url("https://api.spark.example.com/v1"), "metering")
+        self.assertEqual(infer_probe_from_url("https://api.dark.example.com/v1"), "metering")
+        self.assertEqual(infer_probe_from_url("https://api.benchmark.example.com/v1"), "metering")
+        self.assertEqual(infer_probe_from_url("https://ark.cn-beijing.volces.com/api/v3"), "volcengine_ark")
+        self.assertEqual(infer_probe_from_url("https://ark.cn-beijing.volces.com/api/plan/v3"), "volcengine_ark")
+        self.assertEqual(infer_probe_from_url("https://api.example.com/v3", "ARK_API_KEY"), "volcengine_ark")
+
+    def test_check_readyz_brackets_ipv6_literal(self) -> None:
+        # IPv6 hosts must be bracketed in the URL, or urlopen builds an invalid authority.
+        with patch("quota_router.daemon.urllib.request.urlopen", side_effect=OSError("refused")) as mocked:
+            self.assertIsNone(check_readyz("::1", 41580, timeout=0.1))
+        self.assertEqual(mocked.call_args.args[0], "http://[::1]:41580/readyz")
+        with patch("quota_router.daemon.urllib.request.urlopen", side_effect=OSError("refused")) as mocked:
+            check_readyz("127.0.0.1", 41580, timeout=0.1)
+        self.assertEqual(mocked.call_args.args[0], "http://127.0.0.1:41580/readyz")
+
+    def test_stop_daemon_timeout_keeps_pid_file(self) -> None:
+        # A process that survives SIGTERM must not be reported as stopped, and the pid file must be kept so
+        # the next `qrouter stop` can still find and retry it.
+        import subprocess
+        import sys
+
+        child = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import signal,sys,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                "print('ready', flush=True); time.sleep(60)",
+            ],
+            stdout=subprocess.PIPE,
+        )
+        try:
+            # Wait for the child to install its SIG_IGN handler; signalling earlier would kill it outright.
+            assert child.stdout is not None
+            self.assertEqual(child.stdout.readline().strip(), b"ready")
+            with tempfile.TemporaryDirectory() as td:
+                pid_file = Path(td) / "proxy.pid"
+                pid_file.write_text(f"{child.pid}\n", encoding="utf-8")
+                ok, msg = stop_daemon(pid_file)
+                self.assertFalse(ok)
+                self.assertEqual(msg, f"Proxy (pid={child.pid}) did not exit within timeout.")
+                self.assertTrue(pid_file.is_file())
+        finally:
+            child.kill()
+            child.wait()
+
+    def test_bundled_assets_match_repo_root_byte_for_byte(self) -> None:
+        # Installed wheels only ship data/bundled/, so every bundled copy must stay identical to its source.
+        repo = Path(__file__).resolve().parents[1]
+        bundled = repo / "src" / "quota_router" / "data" / "bundled"
+        files = sorted(p.relative_to(bundled).as_posix() for p in bundled.rglob("*") if p.is_file())
+        self.assertTrue(files, "bundled assets directory is empty")
+        for rel in files:
+            root_src = repo / rel
+            self.assertTrue(root_src.is_file(), f"no repo counterpart for bundled asset {rel}")
+            self.assertEqual(
+                (bundled / rel).read_bytes(), root_src.read_bytes(), f"bundled {rel} drifted from repo root"
+            )
 
 
 if __name__ == "__main__":

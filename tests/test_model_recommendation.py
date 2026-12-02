@@ -311,6 +311,8 @@ class TestModelRecommendationV9(unittest.TestCase):
     # Gate 3: Token-boundary heuristic
     # ------------------------------------------------------------------
     def test_gate03_token_boundary_heuristic(self) -> None:
+        from quota_router.catalog import compute_task_quality
+
         for non_mini in ("gemini-2.5-pro", "minimax-m1", "minicpm-v"):
             prof = heuristic_profile(non_mini)
             self.assertNotEqual(prof.credit_multiplier, 0.3, msg=f"{non_mini} falsely matched 'mini'")
@@ -320,6 +322,22 @@ class TestModelRecommendationV9(unittest.TestCase):
             prof = heuristic_profile(is_mini)
             self.assertEqual(prof.credit_multiplier, 0.3, msg=f"{is_mini} should match lightweight")
             self.assertIsNone(prof.max_context_tokens)
+
+        # Economy tier must rank strictly below lightweight in cost & quality,
+        # and unknown standard models must NOT be Pareto-dominated by lightweight flash models.
+        eco = heuristic_profile("custom-flash-economy")
+        lite = heuristic_profile("custom-flash")
+        unk = heuristic_profile("custom-unknown-v9")
+        self.assertEqual(eco.credit_multiplier, 0.15)
+        self.assertLess(eco.credit_multiplier, lite.credit_multiplier)
+        self.assertLess(compute_task_quality(eco, "general"), compute_task_quality(lite, "general"))
+        self.assertGreater(compute_task_quality(unk, "general"), compute_task_quality(lite, "general"))
+
+        # Built-in catalog includes calibrated profiles for active real-world models
+        for mid in ("glm-5.3", "deepseek-v4.1-flash", "deepseek-v4.1-flash-economy", "claude-haiku-5-5", "claude-sonnet-5-5"):
+            resolved = resolve_model_profile(mid)
+            self.assertEqual(resolved.source, "builtin_catalog", msg=f"{mid} should resolve from builtin_catalog")
+            self.assertIsNotNone(resolved.max_context_tokens)
 
     # ------------------------------------------------------------------
     # Gate 4: EWMA 30s interval, first-sample seeding, resets_at=None,
